@@ -6,7 +6,6 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import TeacherNavigation from "../../components/navigation/TeacherNavigation.jsx";
 import LessonBlockEditor, {
   MAX_IMPORTED_TEXT_LENGTH,
 } from "./lessons/LessonBlockEditor.jsx";
@@ -697,7 +696,6 @@ export default function TeacherLessons() {
       pageClassName="page-teacher-lessons"
       title="Lessons"
       description="Create and manage your class lessons."
-      navigation={<TeacherNavigation activePath="/teacher/lessons" />}
       headerAction={
         <button
           type="button"

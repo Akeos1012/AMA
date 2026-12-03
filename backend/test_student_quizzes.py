@@ -17,18 +17,28 @@ class StudentQuizApiTests(unittest.TestCase):
             "student-1": SimpleNamespace(disabled=False),
             "student-2": SimpleNamespace(disabled=False),
             "teacher-1": SimpleNamespace(disabled=False),
+            "teacher-2": SimpleNamespace(disabled=False),
         }
         self.database.collection("users").documents.update(
             {
-                "student-1": {"role": "student", "status": "active"},
-                "student-2": {"role": "student", "status": "active"},
+                "student-1": {"role": "student", "status": "active", "name": "Student One"},
+                "student-2": {"role": "student", "status": "active", "name": "Student Two"},
                 "teacher-1": {"role": "teacher", "status": "active"},
+                "teacher-2": {"role": "teacher", "status": "active"},
             }
         )
         self.database.collection("classes").documents.update(
             {
-                "class-1": {"status": "active"},
-                "class-2": {"status": "active"},
+                "class-1": {
+                    "status": "active",
+                    "grade_level": "Grade 1",
+                    "section": "A",
+                },
+                "class-2": {
+                    "status": "active",
+                    "grade_level": "Grade 2",
+                    "section": "B",
+                },
             }
         )
         self.database.collection("subjects").documents["subject-1"] = {
@@ -72,7 +82,12 @@ class StudentQuizApiTests(unittest.TestCase):
 
     def mock_verify_token(self, request: Request):
         token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-        roles = {"student-1": "student", "student-2": "student", "teacher-1": "teacher"}
+        roles = {
+            "student-1": "student",
+            "student-2": "student",
+            "teacher-1": "teacher",
+            "teacher-2": "teacher",
+        }
         if token not in roles:
             raise HTTPException(status_code=401, detail="Invalid Firebase ID token")
         return {"uid": token, "role": roles[token]}
@@ -96,7 +111,11 @@ class StudentQuizApiTests(unittest.TestCase):
             "class_id": class_id,
             "subject_id": "subject-1",
             "teacher_id": "teacher-1",
+            "target_class_id": class_id,
             "title": "Cell Energy Quiz",
+            "published_title": "Cell Energy Quiz",
+            "published_grade_level": "Grade 1" if class_id == "class-1" else "Grade 2",
+            "published_section": "A" if class_id == "class-1" else "B",
             "description": "Review quiz",
             "opening_at": opening_at,
             "closing_at": closing_at,
@@ -389,6 +408,180 @@ class StudentQuizApiTests(unittest.TestCase):
         response = self.client.get(
             "/api/student/quizzes",
             headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_teacher_results_report_roster_completion_and_pending_essay_grade(self):
+        self.database.collection("class_memberships").documents["membership-3"] = {
+            "class_id": "class-1",
+            "student_uid": "student-2",
+            "status": "active",
+        }
+        submitted = self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers("student-1"),
+            json={
+                "answers": [
+                    {"question_id": 0, "answer": "Mitochondria"},
+                    {"question_id": 1, "answer": "ATP stores usable energy."},
+                ]
+            },
+        )
+        self.assertEqual(submitted.status_code, 200)
+
+        response = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["title"], "Cell Energy Quiz")
+        self.assertEqual(payload["target_grade"], "Grade 1")
+        self.assertEqual(payload["target_section"], "A")
+        self.assertEqual(payload["total_students_assigned"], 2)
+        self.assertEqual(payload["students_submitted"], 1)
+        self.assertEqual(payload["completion_percentage"], 50)
+        students = {item["student_uid"]: item for item in payload["students"]}
+        self.assertEqual(students["student-1"]["name"], "Student One")
+        self.assertEqual(students["student-1"]["score"]["earned_points"], 1)
+        self.assertFalse(students["student-1"]["score"]["is_final"])
+        self.assertEqual(students["student-1"]["score"]["pending_essay_count"], 1)
+        self.assertFalse(students["student-2"]["submitted"])
+        self.assertIsNone(students["student-2"]["score"])
+
+        detail = self.client.get(
+            "/api/quizzes/quiz-published/results/student-1",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["questions"][0]["correct_answer"], "Mitochondria")
+        self.assertEqual(detail.json()["questions"][1]["correctness"], "pending")
+        self.assertEqual(detail.json()["questions"][1]["rubric"][0]["met"], None)
+
+    def test_teacher_can_grade_essay_rubric_and_finalize_score(self):
+        self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers("student-1"),
+            json={
+                "answers": [
+                    {"question_id": 0, "answer": "Mitochondria"},
+                    {"question_id": 1, "answer": "ATP stores usable energy."},
+                ]
+            },
+        )
+        response = self.client.put(
+            "/api/quizzes/quiz-published/results/student-1/grade",
+            headers=self.headers("teacher-1"),
+            json={
+                "essay_grades": [
+                    {"question_id": 1, "rubric_scores": [True]},
+                ]
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["student"]["score"]["is_final"])
+        self.assertEqual(response.json()["student"]["score"]["earned_points"], 2)
+        self.assertEqual(response.json()["student"]["score"]["percentage"], 100)
+        self.assertEqual(response.json()["questions"][1]["correctness"], "correct")
+
+        listed = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers("student-1"),
+        )
+        self.assertEqual(listed.status_code, 404)
+        student_quizzes = self.client.get(
+            "/api/student/quizzes",
+            headers=self.headers("student-1"),
+        )
+        self.assertEqual(student_quizzes.status_code, 200)
+        self.assertNotIn("correct_answer", str(student_quizzes.json()))
+        self.assertNotIn("score", str(student_quizzes.json()))
+
+    def test_identification_uses_normalized_exact_answer_matching(self):
+        self.database.documents["quizzes"]["quiz-published"]["questions"] = [
+            {
+                "type": "identification",
+                "prompt": "Name the energy-carrying molecule.",
+                "correct_answer": "adenosine triphosphate",
+                "accepted_alternatives": ["ATP"],
+            }
+        ]
+        submitted = self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers("student-1"),
+            json={
+                "answers": [
+                    {"question_id": 0, "answer": "  ADENOSINE   triphosphate "},
+                ]
+            },
+        )
+        self.assertEqual(submitted.status_code, 200)
+        result = self.client.get(
+            "/api/quizzes/quiz-published/results/student-1",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["questions"][0]["correctness"], "correct")
+
+    def test_empty_class_has_zero_completion_and_closed_quizzes_remain_viewable(self):
+        self.database.documents["class_memberships"]["membership-1"]["status"] = "inactive"
+        self.database.documents["quizzes"]["quiz-published"]["closing_at"] = NOW - timedelta(hours=1)
+        response = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total_students_assigned"], 0)
+        self.assertEqual(response.json()["students_submitted"], 0)
+        self.assertEqual(response.json()["completion_percentage"], 0)
+
+    def test_zero_submissions_show_assigned_students_without_scores(self):
+        response = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["total_students_assigned"], 1)
+        self.assertEqual(payload["students_submitted"], 0)
+        self.assertEqual(payload["completion_percentage"], 0)
+        self.assertFalse(payload["students"][0]["submitted"])
+        self.assertIsNone(payload["students"][0]["score"])
+
+    def test_results_require_quiz_owner_and_active_target_assignment(self):
+        wrong_owner = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-2"),
+        )
+        self.assertEqual(wrong_owner.status_code, 404)
+
+        self.database.documents["class_teacher_assignments"]["assignment-1"]["status"] = "inactive"
+        unauthorized_assignment = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(unauthorized_assignment.status_code, 403)
+
+    def test_results_require_active_teacher_account_and_matching_target_section(self):
+        self.database.documents["users"]["teacher-1"]["status"] = "inactive"
+        inactive_teacher = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(inactive_teacher.status_code, 403)
+
+        self.database.documents["users"]["teacher-1"]["status"] = "active"
+        self.database.documents["quizzes"]["quiz-published"]["published_section"] = "Other"
+        mismatched_section = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(mismatched_section.status_code, 404)
+
+    def test_student_cannot_access_teacher_results(self):
+        response = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("student-1"),
         )
         self.assertEqual(response.status_code, 403)
 

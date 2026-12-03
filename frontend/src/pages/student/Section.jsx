@@ -1,6 +1,5 @@
 import React from "react";
 import SectionPage from "../../components/SectionPage.jsx";
-import StudentNavigation from "../../components/navigation/StudentNavigation.jsx";
 import StudentQuizzes from "./StudentQuizzes.jsx";
 
 const sectionByPath = {
@@ -21,7 +20,6 @@ export default function StudentSection() {
     <SectionPage
       role="student"
       title={title}
-      navigation={<StudentNavigation activePath={activePath} />}
     />
   );
 }

@@ -1,6 +1,5 @@
 import React from "react";
 import SectionPage from "../../components/SectionPage.jsx";
-import TeacherNavigation from "../../components/navigation/TeacherNavigation.jsx";
 
 const sectionByPath = {
   "/teacher/lessons": "Lessons",
@@ -16,7 +15,6 @@ export default function TeacherSection() {
     <SectionPage
       role="teacher"
       title={title}
-      navigation={<TeacherNavigation activePath={activePath} />}
     />
   );
 }

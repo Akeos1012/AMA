@@ -2,8 +2,18 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>AMA LMS</title>
+    <script>
+      try {
+        document.documentElement.dataset.portalSidebarCollapsed =
+          window.localStorage.getItem("admin-sidebar-collapsed") === "true"
+            ? "true"
+            : "false";
+      } catch {
+        document.documentElement.dataset.portalSidebarCollapsed = "false";
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

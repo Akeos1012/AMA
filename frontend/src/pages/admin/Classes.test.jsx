@@ -38,10 +38,6 @@ vi.mock("../../components/PortalLayout.jsx", () => ({
   ),
 }));
 
-vi.mock("../../components/navigation/AdminNavigation.jsx", () => ({
-  default: () => null,
-}));
-
 vi.mock("./classes/ClassFormDialog.jsx", () => ({ default: () => null }));
 vi.mock("./classes/ClassScheduleDialog.jsx", () => ({ default: () => null }));
 
@@ -161,26 +157,43 @@ function configureApi({
   accountResponse = response(200, accounts),
   failUid = "",
   pendingUid = "",
+  classes: records = classRecords,
 } = {}) {
   const memberships = new Map([
     ["class-1", new Set(["student-enrolled"])],
     ["class-2", new Set(["student-other-class"])],
   ]);
   const requests = [];
+  const statusChanges = [];
+  let currentClassStatus = classStatus;
   let resolvePending;
   mocks.authenticatedFetch.mockImplementation((_user, endpoint, options = {}) => {
     if (endpoint === "/api/admin/users") return Promise.resolve(accountResponse);
     if (endpoint === "/api/admin/subjects") return Promise.resolve(response(200, []));
+    if (endpoint === "/api/admin/teacher-assignments") {
+      return Promise.resolve(response(200, []));
+    }
     if (endpoint === "/api/admin/classes") {
       return Promise.resolve(
         response(
           200,
-          classRecords.map((record) =>
+          records.map((record) =>
             record.id === "class-1"
-              ? { ...record, status: classStatus }
+              ? { ...record, status: currentClassStatus }
               : record,
           ),
         ),
+      );
+    }
+
+    const classMatch = endpoint.match(/^\/api\/admin\/classes\/([^/]+)$/);
+    if (classMatch && options.method === "PATCH") {
+      const body = JSON.parse(options.body);
+      statusChanges.push({ id: classMatch[1], status: body.status });
+      currentClassStatus = body.status;
+      const record = records.find((item) => item.id === classMatch[1]);
+      return Promise.resolve(
+        response(200, { ...record, status: body.status }),
       );
     }
 
@@ -240,24 +253,31 @@ function configureApi({
     }
     return Promise.resolve(response(404, { detail: "Not found." }));
   });
-  return { requests, resolvePending: () => resolvePending?.() };
+  return {
+    requests,
+    statusChanges,
+    resolvePending: () => resolvePending?.(),
+  };
 }
 
 async function openStudentsDialog() {
   render(<Classes />);
-  const openButton = await screen.findByRole("button", { name: "Students" });
+  const openButton = await screen.findByRole("button", {
+    name: "Manage students",
+  });
   await userEvent.setup().click(openButton);
   return screen.findByRole("button", { name: "Add Students" });
 }
 
 beforeEach(() => {
-  localStorage.setItem("ama-lms-admin-selected-class", "class-1");
+  window.history.replaceState({}, "", "/admin/classes?class=class-1");
 });
 
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   localStorage.clear();
+  window.history.replaceState({}, "", "/");
 });
 
 describe("admin class student assignment", () => {
@@ -265,7 +285,7 @@ describe("admin class student assignment", () => {
     configureApi({ classStatus: "inactive" });
     render(<Classes />);
     await userEvent.setup().click(
-      await screen.findByRole("button", { name: "Students" }),
+      await screen.findByRole("button", { name: "Manage students" }),
     );
 
     expect(
@@ -414,7 +434,7 @@ describe("admin class student assignment", () => {
 
     expect(
       await within(addStudents).findByText(
-        "Unable to load student accounts. Please try again.",
+        /Unable to load student accounts\. Please try again\./,
       ),
     ).toBeTruthy();
     expect(within(addStudents).getByRole("button", { name: "Retry" })).toBeTruthy();
@@ -437,5 +457,138 @@ describe("admin class student assignment", () => {
         name: "Confirm Assignment",
       }),
     ).toHaveProperty("disabled", true);
+  });
+});
+
+describe("admin Classes page controls", () => {
+  it("keeps the selected class and query-backed page state after refresh", async () => {
+    configureApi();
+    window.history.replaceState(
+      {},
+      "",
+      "/admin/classes?q=grade&year=all&grade=Grade+1&status=Active&sort=section&dir=desc&class=class-2&page=1",
+    );
+    render(<Classes />);
+
+    const selectedRow = await screen.findByRole("row", {
+      name: /Grade 1 B/,
+    });
+    expect(selectedRow.getAttribute("aria-selected")).toBe("true");
+    expect(
+      screen.getByRole("heading", { name: "Grade 1 - B" }),
+    ).toBeTruthy();
+    await waitFor(() => {
+      expect(window.location.search).toContain("class=class-2");
+      expect(window.location.search).toContain("sort=section");
+      expect(window.location.search).toContain("dir=desc");
+      expect(window.location.search).toContain("grade=Grade");
+      expect(window.location.search).toContain("status=Active");
+      expect(window.location.search).toContain("q=grade");
+    });
+  });
+
+  it("sorts table headers and supports keyboard row selection", async () => {
+    configureApi();
+    const user = userEvent.setup();
+    render(<Classes />);
+
+    const sectionHeader = await screen.findByRole("columnheader", {
+      name: "Section",
+    });
+    expect(
+      screen
+        .getByRole("columnheader", { name: "Grade Level" })
+        .getAttribute("aria-sort"),
+    ).toBe("ascending");
+    await user.click(within(sectionHeader).getByRole("button"));
+    expect(sectionHeader.getAttribute("aria-sort")).toBe("ascending");
+    await user.click(within(sectionHeader).getByRole("button"));
+    expect(sectionHeader.getAttribute("aria-sort")).toBe("descending");
+
+    const sectionBRow = screen.getByRole("row", { name: /Grade 1 B/ });
+    sectionBRow.focus();
+    await user.keyboard("{Enter}");
+    expect(sectionBRow.getAttribute("aria-selected")).toBe("true");
+    expect(
+      screen.getByRole("heading", { name: "Grade 1 - B" }),
+    ).toBeTruthy();
+  });
+
+  it("debounces search and clears the active filters", async () => {
+    configureApi();
+    const user = userEvent.setup();
+    render(<Classes />);
+
+    const search = await screen.findByRole("searchbox", {
+      name: "Search",
+    });
+    await user.type(search, "B");
+    expect(
+      screen.getByRole("button", { name: "Clear filters" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("row", { name: /Grade 1 A/ }),
+    ).toBeTruthy();
+
+    await waitFor(() => {
+      expect(screen.queryByRole("row", { name: /Grade 1 A/ })).toBeNull();
+      expect(screen.getByRole("row", { name: /Grade 1 B/ })).toBeTruthy();
+    });
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => {
+      expect(screen.getByRole("row", { name: /Grade 1 A/ })).toBeTruthy();
+      expect(screen.getByRole("row", { name: /Grade 1 B/ })).toBeTruthy();
+    });
+  });
+
+  it("requires confirmation before deactivating a class and returns focus on cancel", async () => {
+    const api = configureApi();
+    const user = userEvent.setup();
+    render(<Classes />);
+
+    const overflowButton = await screen.findByRole("button", {
+      name: "More actions for Grade 1 Section A",
+    });
+    await user.click(overflowButton);
+    await user.click(screen.getByRole("menuitem", { name: "Deactivate" }));
+    const dialog = screen.getByRole("alertdialog", {
+      name: "Deactivate Grade 1 - A?",
+    });
+    expect(dialog.textContent).toContain("1 enrolled student");
+    expect(api.statusChanges).toHaveLength(0);
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toBe(document.activeElement);
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(document.activeElement).toBe(overflowButton);
+
+    await user.click(overflowButton);
+    await user.click(screen.getByRole("menuitem", { name: "Deactivate" }));
+    const confirmDialog = screen.getByRole("alertdialog", {
+      name: "Deactivate Grade 1 - A?",
+    });
+    await user.click(
+      within(confirmDialog).getByRole("button", { name: "Deactivate" }),
+    );
+    await waitFor(() => {
+      expect(api.statusChanges).toEqual([
+        { id: "class-1", status: "inactive" },
+      ]);
+    });
+    expect(
+      await screen.findByRole("button", { name: "Activate" }),
+    ).toBeTruthy();
+  });
+
+  it("shows a first-class empty state when there are no classes", async () => {
+    configureApi({ classes: [] });
+    render(<Classes />);
+
+    expect(await screen.findByText("No classes yet.")).toBeTruthy();
+    expect(
+      screen.getAllByRole("button", { name: "+ Create Class" }),
+    ).toHaveLength(2);
   });
 });

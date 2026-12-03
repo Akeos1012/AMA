@@ -68,11 +68,11 @@ export default function UserAccountDialog({
               value={form.role}
               onChange={onFormChange}
               required
-              disabled={Boolean(editingUser)}
             >
               <option value="">Select role</option>
               <option value="student">Student</option>
               <option value="teacher">Teacher</option>
+              <option value="admin">Admin</option>
             </select>
           </div>
 
@@ -101,6 +101,28 @@ export default function UserAccountDialog({
               required
             />
           </div>
+
+          {editingUser && (
+            <div className="form-group">
+              <label htmlFor="user-status">Status</label>
+              <select
+                id="user-status"
+                name="disabled"
+                value={form.disabled ? "inactive" : "active"}
+                onChange={(event) =>
+                  onFormChange({
+                    target: {
+                      name: "disabled",
+                      value: event.target.value === "inactive",
+                    },
+                  })
+                }
+              >
+                <option value="active">Active</option>
+                <option value="inactive">Inactive</option>
+              </select>
+            </div>
+          )}
 
           {form.role === "student" && (
             <div id="student-fields">

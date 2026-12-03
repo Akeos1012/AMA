@@ -9,6 +9,13 @@ from google.api_core.exceptions import AlreadyExists, NotFound
 from google.cloud.firestore_v1 import SERVER_TIMESTAMP
 
 from app.api.auth import require_admin, verify_firebase_token
+from app.services.class_constraints import (
+    ADVISER_KEY_COLLECTION,
+    CLASS_KEY_COLLECTION,
+    adviser_key_id,
+    class_key_id,
+)
+from app.services.school_year import current_school_year
 
 _class_models = importlib.import_module("app.models.class")
 ClassCreateRequest = _class_models.ClassCreateRequest
@@ -56,12 +63,144 @@ def document_data(snapshot: Any, label: str) -> dict[str, Any]:
 
 def class_response(document_id: str, data: dict[str, Any]) -> ClassResponse:
     try:
-        return ClassResponse.model_validate(data | {"id": document_id})
+        response_data = dict(data)
+        response_data.setdefault("school_year", current_school_year())
+        response_data.setdefault("capacity", None)
+        return ClassResponse.model_validate(response_data | {"id": document_id})
     except (TypeError, ValueError):
         raise HTTPException(
             status_code=500,
             detail="Stored class data is invalid.",
         ) from None
+
+
+def class_constraint_refs(database, class_data: dict[str, Any]):
+    school_year = class_data.get("school_year") or current_school_year()
+    refs = [
+        database.collection(CLASS_KEY_COLLECTION).document(
+            class_key_id(
+                class_data["grade_level"],
+                class_data["section"],
+                school_year,
+            )
+        )
+    ]
+    teacher_uid = class_data.get("lead_teacher_uid")
+    if class_data.get("status") == "active" and teacher_uid:
+        refs.append(
+            database.collection(ADVISER_KEY_COLLECTION).document(
+                adviser_key_id(school_year, teacher_uid)
+            )
+        )
+    return refs
+
+
+def validate_class_constraints(
+    database,
+    transaction,
+    class_data: dict[str, Any],
+    current_class_id: str | None = None,
+) -> None:
+    school_year = class_data.get("school_year") or current_school_year()
+    class_snapshots = transaction.get(database.collection(CLASS_COLLECTION))
+    for snapshot in class_snapshots:
+        if snapshot.id == current_class_id:
+            continue
+        existing = snapshot.to_dict() or {}
+        existing_year = existing.get("school_year") or current_school_year()
+        if (
+            existing.get("grade_level") == class_data.get("grade_level")
+            and str(existing.get("section", "")).strip().casefold()
+            == str(class_data.get("section", "")).strip().casefold()
+            and existing_year == school_year
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A section named '{class_data['section']}' already exists "
+                    f"in {class_data['grade_level']} for {school_year}."
+                ),
+            )
+        if (
+            class_data.get("status") == "active"
+            and class_data.get("lead_teacher_uid")
+            and existing.get("status") == "active"
+            and existing.get("lead_teacher_uid") == class_data["lead_teacher_uid"]
+            and existing_year == school_year
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This teacher is already an adviser of "
+                    f"{existing.get('grade_level', 'another grade')} - "
+                    f"{existing.get('section', 'another section')} for {school_year}."
+                ),
+            )
+
+    marker_refs = class_constraint_refs(database, class_data)
+    marker_snapshots = [
+        (reference, reference.get(transaction=transaction))
+        for reference in marker_refs
+    ]
+    for _, snapshot in marker_snapshots:
+        marker = snapshot.to_dict() or {} if snapshot.exists else {}
+        if marker.get("class_id") and marker.get("class_id") != current_class_id:
+            raise HTTPException(
+                status_code=409,
+                detail="A conflicting class or adviser assignment already exists.",
+            )
+
+    old_refs = []
+    if current_class_id:
+        current_snapshot = database.collection(CLASS_COLLECTION).document(
+            current_class_id
+        ).get(transaction=transaction)
+        if current_snapshot.exists:
+            old_refs = class_constraint_refs(
+                database,
+                current_snapshot.to_dict() or {},
+            )
+    new_ref_ids = {reference.id for reference in marker_refs}
+    old_marker_snapshots = [
+        (reference, reference.get(transaction=transaction))
+        for reference in old_refs
+    ]
+
+    for reference, snapshot in marker_snapshots:
+        marker = snapshot.to_dict() or {} if snapshot.exists else {}
+        if not snapshot.exists:
+            transaction.create(reference, {"class_id": current_class_id})
+        elif marker.get("class_id") == current_class_id and not current_class_id:
+            raise HTTPException(
+                status_code=409,
+                detail="A conflicting class or adviser assignment already exists.",
+            )
+
+    for reference, snapshot in old_marker_snapshots:
+        marker = snapshot.to_dict() or {} if snapshot.exists else {}
+        if (
+            reference.id not in new_ref_ids
+            and snapshot.exists
+            and marker.get("class_id") == current_class_id
+        ):
+            transaction.delete(reference)
+
+
+def active_membership_count(database, class_id: str, transaction=None) -> int:
+    query = database.collection(MEMBERSHIP_COLLECTION).where(
+        "class_id",
+        "==",
+        class_id,
+    )
+    snapshots = transaction.get(query) if transaction else query.stream()
+    return len(
+        {
+            membership.get("student_uid")
+            for snapshot in snapshots
+            if (membership := (snapshot.to_dict() or {})).get("status") == "active"
+            and isinstance(membership.get("student_uid"), str)
+        }
+    )
 
 
 def assignment_response(
@@ -93,7 +232,16 @@ def membership_response(
 def validate_account(database, uid: str, expected_role: str) -> dict[str, Any]:
     validate_document_id(uid, "account ID")
     profile_snapshot = database.collection(USER_COLLECTION).document(uid).get()
-    profile = document_data(profile_snapshot, "User account")
+    if not profile_snapshot.exists:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This {expected_role}'s profile is incomplete."
+                if expected_role == "teacher"
+                else "The user profile is incomplete."
+            ),
+        )
+    profile = profile_snapshot.to_dict() or {}
 
     try:
         account = firebase_auth.get_user(uid)
@@ -409,12 +557,23 @@ def create_class(data: ClassCreateRequest) -> ClassResponse:
             "updated_at": SERVER_TIMESTAMP,
         }
     )
+
+    @firestore.transactional
+    def save_class(transaction):
+        validate_class_constraints(
+            database,
+            transaction,
+            class_data,
+            current_class_id=class_ref.id,
+        )
+        transaction.create(class_ref, class_data)
+
     try:
-        class_ref.create(class_data)
+        save_class(database.transaction())
     except AlreadyExists:
         raise HTTPException(
             status_code=409,
-            detail="A class with this identifier already exists.",
+            detail="A conflicting class or adviser assignment was saved concurrently.",
         ) from None
 
     return class_response(class_ref.id, class_ref.get().to_dict() or {})
@@ -433,33 +592,74 @@ def update_class(class_id: str, data: ClassUpdateRequest) -> ClassResponse:
     validate_path_class_id(class_id)
     database = get_database()
     class_ref = database.collection(CLASS_COLLECTION).document(class_id)
-    current_data = document_data(class_ref.get(), "Class")
-
     changes = data.model_dump(exclude_unset=True)
     if "lead_teacher_uid" in changes and changes["lead_teacher_uid"] is not None:
         validate_account(database, changes["lead_teacher_uid"], "teacher")
-    if "schedule" in changes or "grade_level" in changes:
-        schedule = changes.get("schedule", current_data.get("schedule", []))
-        schedule = [
-            item.model_dump() if isinstance(item, ClassScheduleEntry) else item
-            for item in schedule
-        ]
-        validate_class_schedule(
+
+    @firestore.transactional
+    def save_class(transaction):
+        current_snapshot = class_ref.get(transaction=transaction)
+        current_data = document_data(current_snapshot, "Class")
+        updated_data = current_data | changes
+        updated_data.setdefault("school_year", current_school_year())
+        updated_data.setdefault("capacity", None)
+        if "section" in changes or "grade_level" in changes:
+            updated_data["name"] = (
+                f"{updated_data['grade_level']} - {updated_data['section']}"
+            )
+
+        if "schedule" in changes or "grade_level" in changes:
+            schedule = changes.get("schedule", current_data.get("schedule", []))
+            schedule = [
+                item.model_dump() if isinstance(item, ClassScheduleEntry) else item
+                for item in schedule
+            ]
+            validate_class_schedule(
+                database,
+                updated_data.get("status", "active"),
+                updated_data.get("grade_level", ""),
+                schedule,
+            )
+            if "schedule" in changes:
+                updated_data["schedule"] = schedule
+                changes["schedule"] = schedule
+
+        if "capacity" in changes and changes["capacity"] is not None:
+            enrolled_count = active_membership_count(
+                database,
+                class_id,
+                transaction,
+            )
+            if changes["capacity"] < enrolled_count:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Capacity cannot be lower than the {enrolled_count} "
+                        "students already enrolled."
+                    ),
+                )
+
+        validate_class_constraints(
             database,
-            changes.get("status", current_data.get("status", "active")),
-            changes.get("grade_level", current_data.get("grade_level", "")),
-            schedule,
+            transaction,
+            updated_data,
+            current_class_id=class_id,
         )
-        if "schedule" in changes:
-            changes["schedule"] = schedule
-    changes["updated_at"] = SERVER_TIMESTAMP
+        changes["updated_at"] = SERVER_TIMESTAMP
+        transaction.update(class_ref, changes)
+        return updated_data | {"updated_at": SERVER_TIMESTAMP}
 
     try:
-        class_ref.update(changes)
+        save_class(database.transaction())
     except NotFound:
         raise HTTPException(status_code=404, detail="Class not found.") from None
+    except AlreadyExists:
+        raise HTTPException(
+            status_code=409,
+            detail="A conflicting class or adviser assignment was saved concurrently.",
+        ) from None
 
-    updated_data = class_ref.get().to_dict() or current_data
+    updated_data = class_ref.get().to_dict() or {}
     return class_response(class_id, updated_data)
 
 
@@ -599,6 +799,23 @@ def create_teacher_assignment(
                 )
 
             existing_snapshot = assignment_ref.get(transaction=transaction)
+            conflicting = [
+                snapshot
+                for snapshot in transaction.get(
+                    database.collection(ASSIGNMENT_COLLECTION)
+                )
+                if data.status == "active"
+                and (snapshot.to_dict() or {}).get("class_id") == class_id
+                and (snapshot.to_dict() or {}).get("subject_id") == data.subject_id
+                and (snapshot.to_dict() or {}).get("status") == "active"
+                and snapshot.id != assignment_id
+            ]
+            if conflicting:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This subject is already assigned to another teacher in this section.",
+                )
+
             if existing_snapshot.exists:
                 existing_data = existing_snapshot.to_dict() or {}
                 if existing_data.get("status") == data.status:
@@ -752,6 +969,21 @@ def create_membership(
                 return
 
             if data.status == "active":
+                capacity = class_data.get("capacity")
+                if (
+                    capacity is not None
+                    and active_membership_count(
+                        database,
+                        class_id,
+                        transaction,
+                    )
+                    >= capacity
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"This class is at capacity ({capacity} students).",
+                    )
+
                 memberships_query = database.collection(MEMBERSHIP_COLLECTION).where(
                     "student_uid",
                     "==",

@@ -27,10 +27,6 @@ vi.mock("../../components/PortalLayout.jsx", () => ({
   default: ({ children, title }) => <main><h1>{title}</h1>{children}</main>,
 }));
 
-vi.mock("../../components/navigation/StudentNavigation.jsx", () => ({
-  default: () => <nav>Student navigation</nav>,
-}));
-
 const listedQuizzes = [
   { id: "scheduled", title: "Scheduled Quiz", status: "scheduled", opening_at: "2030-01-01T02:00:00Z", closing_at: "2030-01-02T02:00:00Z" },
   { id: "open", title: "Open Quiz", status: "open", opening_at: "2020-01-01T02:00:00Z", closing_at: "2030-01-02T02:00:00Z", grade_level: "Grade 1", section: "A" },

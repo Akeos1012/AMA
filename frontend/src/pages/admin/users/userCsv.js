@@ -10,7 +10,7 @@ export const userGrades = [
 ];
 
 function normalizeCsvHeader(value) {
-  return value.trim().toLowerCase().replace(/[_\s]+/g, " ");
+  return value.trim().toLowerCase().replace(/[_\s]+/g, "_");
 }
 
 export function parseUserCsv(text, fileName) {
@@ -21,24 +21,18 @@ export function parseUserCsv(text, fileName) {
 
   const headers = parsedRows[0].map(normalizeCsvHeader);
   const headerIndexes = {
-    studentId: headers.findIndex((header) =>
-      ["student id", "id"].includes(header),
-    ),
-    name: headers.indexOf("name"),
+    name: headers.indexOf("full_name"),
     email: headers.indexOf("email"),
-    grade: headers.findIndex((header) =>
-      ["grade", "grade level"].includes(header),
-    ),
-    section: headers.indexOf("section"),
-    sex: headers.indexOf("sex"),
+    role: headers.indexOf("role"),
+    id: headers.indexOf("id"),
+    grade: headers.indexOf("grade_level"),
   };
   const missingColumns = Object.entries({
-    "Student ID": headerIndexes.studentId,
-    Name: headerIndexes.name,
+    "Full name": headerIndexes.name,
     Email: headerIndexes.email,
-    Grade: headerIndexes.grade,
-    Section: headerIndexes.section,
-    Sex: headerIndexes.sex,
+    Role: headerIndexes.role,
+    ID: headerIndexes.id,
+    "Grade level": headerIndexes.grade,
   })
     .filter(([, index]) => index < 0)
     .map(([label]) => label);
@@ -46,41 +40,34 @@ export function parseUserCsv(text, fileName) {
     throw new Error(`Missing CSV columns: ${missingColumns.join(", ")}.`);
   }
 
-  const studentIds = new Set();
+  const ids = new Set();
   const emails = new Set();
   const errors = [];
-  const rows = parsedRows.slice(1).map((columns, index) => {
+  const rows = [];
+  const validRows = [];
+  parsedRows.slice(1).forEach((columns, index) => {
     const row = {
-      student_id: columns[headerIndexes.studentId] ?? "",
-      name: columns[headerIndexes.name] ?? "",
-      email: columns[headerIndexes.email] ?? "",
-      grade_level: columns[headerIndexes.grade] ?? "",
-      section: columns[headerIndexes.section] ?? "",
-      sex: (columns[headerIndexes.sex] ?? "").toLowerCase(),
+      name: (columns[headerIndexes.name] ?? "").trim(),
+      email: (columns[headerIndexes.email] ?? "").trim(),
+      role: (columns[headerIndexes.role] ?? "").trim().toLowerCase(),
+      id: (columns[headerIndexes.id] ?? "").trim(),
+      grade_level: (columns[headerIndexes.grade] ?? "").trim(),
     };
     const lineNumber = index + 2;
-    if (Object.values(row).some((value) => !value.trim())) {
-      errors.push(`Row ${lineNumber}: all student fields are required.`);
-    }
-    if (row.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.email)) {
-      errors.push(`Row ${lineNumber}: email address is invalid.`);
-    }
-    if (row.grade_level && !userGrades.includes(row.grade_level)) {
-      errors.push(`Row ${lineNumber}: grade must be Grade 1 through Grade 6.`);
-    }
-    if (row.sex && !["boy", "girl"].includes(row.sex)) {
-      errors.push(`Row ${lineNumber}: sex must be Boy or Girl.`);
-    }
-    if (row.student_id && studentIds.has(row.student_id.toLowerCase())) {
-      errors.push(`Row ${lineNumber}: Student ID is duplicated in this file.`);
-    }
-    if (row.email && emails.has(row.email.toLowerCase())) {
-      errors.push(`Row ${lineNumber}: email is duplicated in this file.`);
-    }
-    studentIds.add(row.student_id.toLowerCase());
-    emails.add(row.email.toLowerCase());
-    return row;
+    const rowErrors = [];
+    if (!row.name) rowErrors.push("missing name");
+    if (!row.email) rowErrors.push("missing email");
+    else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(row.email)) rowErrors.push("invalid email");
+    if (!["student", "teacher", "admin"].includes(row.role)) rowErrors.push("invalid role");
+    if (row.grade_level && row.role === "student" && !userGrades.includes(row.grade_level)) rowErrors.push("unknown grade");
+    if (row.email && emails.has(row.email.toLowerCase())) rowErrors.push("duplicate email in file");
+    if (row.id && ids.has(`${row.role}:${row.id.toLowerCase()}`)) rowErrors.push("duplicate ID in file");
+    rowErrors.forEach((reason) => errors.push(`Row ${lineNumber}: ${reason}.`));
+    if (rowErrors.length === 0) validRows.push(row);
+    rows.push(row);
+    if (row.email) emails.add(row.email.toLowerCase());
+    if (row.id) ids.add(`${row.role}:${row.id.toLowerCase()}`);
   });
 
-  return { rows, errors, fileName };
+  return { rows, validRows, errors, fileName };
 }

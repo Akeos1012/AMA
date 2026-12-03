@@ -1,7 +1,7 @@
 from typing import Any
 
 from app.extraction.lesson_text import ExtractedLessonContent, evidence_id_for_passage
-from app.models.generation import QuizGenerationRequest
+from app.models.generation import QUESTION_TYPES, QuizGenerationRequest
 
 SYSTEM_PROMPT = """You are an expert assessment generator for an accredited academic Learning Management System.
 Your job is to generate high-quality quiz questions strictly grounded in the provided lesson text.
@@ -42,9 +42,10 @@ def build_quiz_prompt(
 
     # Breakdown of requested counts
     counts_lines: list[str] = []
-    for q_type, count in request.question_counts.items():
-        if count > 0:
-            counts_lines.append(f"- {q_type}: {count}")
+    for q_type in QUESTION_TYPES:
+        counts_lines.append(
+            f"- {q_type}: {request.question_counts.get(q_type, 0)}"
+        )
     requested_breakdown = "\n".join(counts_lines)
 
     user_prompt_parts = [
@@ -58,6 +59,8 @@ def build_quiz_prompt(
         "REQUESTED QUESTIONS BREAKDOWN:",
         requested_breakdown,
         f"Total questions requested: {request.total_questions}",
+        "Return every question type array, including an empty array for each type requested as 0.",
+        "Each question type array must contain exactly its requested count.",
     ]
 
     if request.instructions and request.instructions.strip():
@@ -74,9 +77,12 @@ def build_quiz_prompt(
         '{',
         '  "title": "string (descriptive quiz title)",',
         '  "topic": "string (topic name)",',
-        '  "questions": [',
-        '    {"type": "multiple_choice or true_false or identification or essay", "...": "..."}',
-        '  ]',
+        '  "questions": {',
+        '    "multiple_choice": [{"type": "multiple_choice", "...": "..."}],',
+        '    "true_false": [{"type": "true_false", "...": "..."}],',
+        '    "identification": [{"type": "identification", "...": "..."}],',
+        '    "essay": [{"type": "essay", "...": "..."}]',
+        '  }',
         '}',
         "",
         "QUESTION TYPE SPECIFICATIONS:",

@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   auth,
   getIdTokenResult,
@@ -6,7 +12,6 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import AdminNavigation from "../../components/navigation/AdminNavigation.jsx";
 import "./Teachers.css";
 
 const USERS_ENDPOINT = "/api/admin/users";
@@ -21,6 +26,12 @@ const GRADE_LEVELS = [
   "Grade 5",
   "Grade 6",
 ];
+const PAGE_SIZE = 10;
+const currentSchoolYear = () => {
+  const now = new Date();
+  const startYear = now.getFullYear() - (now.getMonth() + 1 < 6 ? 1 : 0);
+  return `${startYear}-${startYear + 1}`;
+};
 
 async function readApiResponse(response) {
   let body = {};
@@ -41,7 +52,7 @@ async function readApiResponse(response) {
 
 function accountStatus(teacher) {
   if (teacher.disabled) return "Disabled";
-  if (teacher.profile_status !== "active") {
+  if (isProfileIncomplete(teacher.profile_status)) {
     return teacher.profile_status ? "Profile inactive" : "Profile missing";
   }
   return "Active";
@@ -94,8 +105,27 @@ export default function Teachers() {
   const [assignments, setAssignments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
+  const [search, setSearch] = useState(
+    () => new URLSearchParams(window.location.search).get("search") || "",
+  );
+  const [statusFilter, setStatusFilter] = useState(
+    () => new URLSearchParams(window.location.search).get("status") || "",
+  );
+  const [schoolYear, setSchoolYear] = useState(
+    () => new URLSearchParams(window.location.search).get("schoolYear") || currentSchoolYear(),
+  );
+  const [assignmentFilter, setAssignmentFilter] = useState(
+    () => new URLSearchParams(window.location.search).get("assignments") || "",
+  );
+  const [sortKey, setSortKey] = useState(
+    () => new URLSearchParams(window.location.search).get("sort") || "teacher",
+  );
+  const [sortDirection, setSortDirection] = useState(
+    () => new URLSearchParams(window.location.search).get("dir") || "asc",
+  );
+  const [page, setPage] = useState(
+    () => Math.max(1, Number(new URLSearchParams(window.location.search).get("page")) || 1),
+  );
   const [selectedTeacherUid, setSelectedTeacherUid] = useState("");
   const [pageMessage, setPageMessage] = useState("");
   const [pageError, setPageError] = useState("");
@@ -108,8 +138,11 @@ export default function Teachers() {
   const [assignmentError, setAssignmentError] = useState("");
   const [isSavingAssignment, setIsSavingAssignment] = useState(false);
   const [changingAssignmentId, setChangingAssignmentId] = useState("");
+  const assignmentPrefillHandled = useRef(false);
+  const loadRequestId = useRef(0);
 
   const loadData = useCallback(async (user) => {
+    const requestId = ++loadRequestId.current;
     setLoading(true);
     setLoadError("");
     try {
@@ -130,6 +163,7 @@ export default function Teachers() {
         throw new Error("The server returned unexpected teacher assignment data.");
       }
 
+      if (requestId !== loadRequestId.current) return;
       const teacherData = userData.filter(
         (userRecord) => userRecord.role === "teacher",
       );
@@ -137,20 +171,70 @@ export default function Teachers() {
       setClasses(classData);
       setSubjects(subjectData);
       setAssignments(assignmentData);
-      setSelectedTeacherUid((currentUid) =>
-        teacherData.some((teacher) => teacher.uid === currentUid)
-          ? currentUid
-          : teacherData[0]?.uid ?? "",
-      );
+      const requestedTeacherUid = new URLSearchParams(
+        window.location.search,
+      ).get("teacher");
+      setSelectedTeacherUid((currentUid) => {
+        const selectable = (teacher) => isTeacherActive(teacher);
+        if (
+          teacherData.some(
+            (teacher) => teacher.uid === requestedTeacherUid && selectable(teacher),
+          )
+        ) {
+          return requestedTeacherUid;
+        }
+        if (
+          teacherData.some(
+            (teacher) => teacher.uid === currentUid && selectable(teacher),
+          )
+        ) {
+          return currentUid;
+        }
+        return teacherData.find(selectable)?.uid ?? "";
+      });
+      const params = new URLSearchParams(window.location.search);
+      const requestedClassId = params.get("class") ?? "";
+      const requestedSubjectId = params.get("subject") ?? "";
+      if (
+        !assignmentPrefillHandled.current &&
+        requestedClassId &&
+        requestedSubjectId
+      ) {
+        assignmentPrefillHandled.current = true;
+        const requestedClass = classData.find(
+          (schoolClass) => schoolClass.id === requestedClassId,
+        );
+        const requestedSubject = subjectData.find(
+          (subject) => subject.id === requestedSubjectId,
+        );
+        const requestedGrade =
+          params.get("grade") || requestedClass?.grade_level || "";
+        if (
+          requestedClass?.status === "active" &&
+          requestedClass.grade_level === requestedGrade &&
+          requestedSubject?.status === "active" &&
+          requestedSubject.grade_levels?.includes(requestedGrade)
+        ) {
+          setAssignmentTeacherUid("");
+          setAssignmentGrade(requestedGrade);
+          setAssignmentClassId(requestedClassId);
+          setAssignmentSubjectId(requestedSubjectId);
+          setAssignmentError("");
+          setIsAssignmentDialogOpen(true);
+        }
+      }
     } catch (error) {
       console.error("Could not load teacher directory:", error);
-      setLoadError(error.message || "Unable to load teacher assignment data.");
+      if (requestId === loadRequestId.current) {
+        setLoadError(error.message || "Unable to load teacher assignment data.");
+      }
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestId.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    let isActive = true;
     const unsubscribe = onAuthStateChanged(
       auth,
       async (user) => {
@@ -160,25 +244,50 @@ export default function Teachers() {
         }
         try {
           const tokenResult = await getIdTokenResult(user, true);
+          if (!isActive) return;
           if (tokenResult.claims.role !== "admin") {
             window.location.replace("/login?notice=unconfigured");
             return;
           }
-          await loadData(user);
+          if (isActive) await loadData(user);
         } catch (error) {
+          if (!isActive) return;
           console.error("Admin authentication check failed:", error);
           setLoadError("Your administrator account could not be verified.");
           setLoading(false);
         }
       },
       (error) => {
+        if (!isActive) return;
         console.error("Admin authentication check failed:", error);
         setLoadError("Your administrator account could not be verified.");
         setLoading(false);
       },
     );
-    return unsubscribe;
+    return () => {
+      isActive = false;
+      unsubscribe();
+    };
   }, [loadData]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const values = {
+      search,
+      status: statusFilter,
+      schoolYear,
+      assignments: assignmentFilter,
+      sort: sortKey,
+      dir: sortDirection,
+      page: page > 1 ? String(page) : "",
+      teacher: selectedTeacherUid,
+    };
+    Object.entries(values).forEach(([key, value]) => {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    });
+    window.history.replaceState({}, "", `${window.location.pathname}?${params.toString()}`);
+  }, [search, statusFilter, schoolYear, assignmentFilter, sortKey, sortDirection, page, selectedTeacherUid]);
 
   const teachersByUid = useMemo(
     () => new Map(teachers.map((teacher) => [teacher.uid, teacher])),
@@ -199,10 +308,15 @@ export default function Teachers() {
         const validAssignments = assignments.filter(
           (assignment) =>
             assignment.teacher_uid === teacher.uid &&
+            (!schoolYear ||
+              !classesById.get(assignment.class_id)?.school_year ||
+              classesById.get(assignment.class_id).school_year === schoolYear) &&
             !assignmentIssue(assignment, teachersByUid, classesById, subjectsById),
         );
         const advisoryClasses = classes.filter(
-          (schoolClass) => schoolClass.lead_teacher_uid === teacher.uid,
+          (schoolClass) =>
+            schoolClass.lead_teacher_uid === teacher.uid &&
+            (!schoolYear || (schoolClass.school_year || currentSchoolYear()) === schoolYear),
         );
         const sectionIds = new Set(
           advisoryClasses
@@ -221,12 +335,12 @@ export default function Teachers() {
           assignmentCount: distinctAssignments.size,
         };
       }),
-    [assignments, classes, subjectsById, teachers, teachersByUid, classesById],
+    [assignments, classes, subjectsById, teachers, teachersByUid, classesById, schoolYear],
   );
 
   const filteredTeachers = useMemo(() => {
     const normalizedSearch = search.trim().toLowerCase();
-    return directory.filter((teacher) => {
+    const filtered = directory.filter((teacher) => {
       const searchableText = [
         teacher.display_name,
         teacher.email,
@@ -237,10 +351,46 @@ export default function Teachers() {
         .join(" ")
         .toLowerCase();
       const matchesSearch = searchableText.includes(normalizedSearch);
-      const matchesStatus = !statusFilter || teacher.status === statusFilter;
-      return matchesSearch && matchesStatus;
+      const matchesStatus =
+        !statusFilter ||
+        (statusFilter === "Profile Incomplete"
+          ? isProfileIncomplete(teacher.profile_status)
+          : statusFilter === "Inactive"
+            ? Boolean(teacher.disabled)
+            : statusFilter === "Active"
+              ? isTeacherActive(teacher)
+              : true);
+      const matchesAssignments =
+        !assignmentFilter ||
+        (assignmentFilter === "Has Advisory Class"
+          ? teacher.advisoryClasses.length > 0
+          : assignmentFilter === "No Advisory Class"
+            ? teacher.advisoryClasses.length === 0
+            : assignmentFilter === "No Assignments"
+              ? teacher.assignmentCount === 0
+              : true);
+      return matchesSearch && matchesStatus && matchesAssignments;
     });
-  }, [directory, search, statusFilter]);
+    return [...filtered].sort((a, b) => {
+      let comparison = 0;
+      if (sortKey === "status") {
+        comparison = accountStatus(a).localeCompare(accountStatus(b));
+      } else if (sortKey === "workload") {
+        comparison = a.assignmentCount - b.assignmentCount;
+      } else {
+        const lastName = (teacher) =>
+          (teacher.display_name || "").trim().split(/\s+/).at(-1) || "";
+        comparison = lastName(a).localeCompare(lastName(b), undefined, { sensitivity: "base" })
+          || (a.display_name || "").localeCompare(b.display_name || "", undefined, { sensitivity: "base" });
+      }
+      return sortDirection === "asc" ? comparison : -comparison;
+    });
+  }, [directory, search, statusFilter, assignmentFilter, sortKey, sortDirection]);
+
+  const paginatedTeachers = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredTeachers.slice(start, start + PAGE_SIZE);
+  }, [filteredTeachers, page]);
 
   const selectedTeacher =
     directory.find((teacher) => teacher.uid === selectedTeacherUid) ?? null;
@@ -295,7 +445,12 @@ export default function Teachers() {
 
   function openAssignmentDialog(assignment = null) {
     setReassigningAssignment(assignment);
-    setAssignmentTeacherUid("");
+    setAssignmentTeacherUid(
+      assignment?.teacher_uid ||
+      (!assignment && selectedTeacher && isTeacherActive(selectedTeacher)
+        ? selectedTeacher.uid
+        : ""),
+    );
     setAssignmentGrade(assignment?.schoolClass?.grade_level ?? "");
     setAssignmentClassId(assignment?.class_id ?? "");
     setAssignmentSubjectId(assignment?.subject_id ?? "");
@@ -488,13 +643,13 @@ export default function Teachers() {
       pageClassName="page-admin-teachers"
       title="Teachers"
       description="Manage teacher profiles and section-specific subject assignments."
-      navigation={<AdminNavigation activePath="/admin/teachers" />}
       headerAction={
         <button
           type="button"
           className="primary-button"
           onClick={() => openAssignmentDialog()}
-          disabled={!eligibleTeachers.length}
+          disabled={selectedTeacher ? !isTeacherActive(selectedTeacher) : !eligibleTeachers.length}
+          title={selectedTeacher && isProfileIncomplete(selectedTeacher.profile_status) ? "Complete this teacher's profile first." : undefined}
         >
           + Assign Subject
         </button>
@@ -518,60 +673,124 @@ export default function Teachers() {
 
       <div className="teachers-toolbar">
         <label>
-          <span>Search teachers</span>
+          <span>Search</span>
           <input
             type="search"
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Name, email, employee ID, or advisory section"
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
+            placeholder="Search by name, email, employee ID, or advisory section"
           />
         </label>
         <label>
-          <span>Account status</span>
-          <select
-            value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-          >
-            <option value="">All statuses</option>
-            <option value="Active">Active</option>
-            <option value="Disabled">Disabled</option>
-            <option value="Profile inactive">Profile inactive</option>
-            <option value="Profile missing">Profile missing</option>
+          <span>School Year</span>
+          <select value={schoolYear} onChange={(event) => { setSchoolYear(event.target.value); setPage(1); }}>
+            <option value="">All School Years</option>
+            {[currentSchoolYear(), `${Number(currentSchoolYear().slice(0, 4)) - 1}-${Number(currentSchoolYear().slice(0, 4))}`, `${Number(currentSchoolYear().slice(0, 4)) + 1}-${Number(currentSchoolYear().slice(0, 4)) + 2}`].map((year) => (
+              <option key={year} value={year}>{year}</option>
+            ))}
           </select>
         </label>
+        <label>
+          <span>Status</span>
+          <select
+            value={statusFilter}
+            onChange={(event) => { setStatusFilter(event.target.value); setPage(1); }}
+          >
+            <option value="">All Statuses</option>
+            <option value="Active">Active</option>
+            <option value="Inactive">Inactive</option>
+            <option value="Profile Incomplete">Profile Incomplete</option>
+            <option value="Disabled">Disabled</option>
+          </select>
+        </label>
+        <label>
+          <span>Assignments</span>
+          <select value={assignmentFilter} onChange={(event) => { setAssignmentFilter(event.target.value); setPage(1); }}>
+            <option value="">All</option>
+            <option value="Has Advisory Class">Has Advisory Class</option>
+            <option value="No Advisory Class">No Advisory Class</option>
+            <option value="No Assignments">No Assignments</option>
+          </select>
+        </label>
+        {(search || statusFilter || schoolYear !== currentSchoolYear() || assignmentFilter) && (
+          <button type="button" className="teachers-clear-filters" onClick={() => {
+            setSearch("");
+            setStatusFilter("");
+            setSchoolYear(currentSchoolYear());
+            setAssignmentFilter("");
+            setPage(1);
+          }}>Clear filters</button>
+        )}
       </div>
 
       <div className="teachers-workspace">
         <section className="teachers-panel" aria-labelledby="teacher-directory-title">
           <div className="section-header teachers-panel-header">
             <h3 id="teacher-directory-title">Teacher Directory</h3>
-            <span>{filteredTeachers.length} teachers</span>
+            <span>{filteredTeachers.length === 0 ? "No teachers" : filteredTeachers.length === 1 ? "1 teacher" : filteredTeachers.length <= PAGE_SIZE ? `${filteredTeachers.length} teachers` : `Showing ${(page - 1) * PAGE_SIZE + 1}-${Math.min(page * PAGE_SIZE, filteredTeachers.length)} of ${filteredTeachers.length} teachers`}</span>
           </div>
           {loading ? (
-            <div className="empty-state"><p>Loading teachers...</p></div>
+            <div className="teacher-skeletons" aria-label="Loading teachers">
+              {Array.from({ length: 5 }).map((_, index) => <div className="teacher-skeleton-row" key={index} />)}
+            </div>
           ) : loadError ? (
-            <div className="empty-state"><p>Teacher data is unavailable.</p></div>
+            <div className="empty-state"><p>Could not load teachers.</p><button type="button" className="secondary-button" onClick={() => loadData(auth.currentUser)}>Try again</button></div>
           ) : filteredTeachers.length === 0 ? (
-            <div className="empty-state"><p>No teachers match these filters.</p></div>
+            <div className="empty-state"><p>{directory.length === 0 ? "No teachers yet." : "No teachers match your filters."}</p>{directory.length === 0 ? <a href="/admin/users">Teacher accounts are created in Users.</a> : <button type="button" className="secondary-button" onClick={() => setSearch("")}>Clear filters</button>}</div>
           ) : (
             <div className="teachers-table-wrap">
               <table className="teachers-table">
                 <thead>
                   <tr>
-                    <th>Name</th>
-                    <th>Status</th>
-                    <th>Advisory class</th>
-                    <th>Sections</th>
-                    <th>Subject assignments</th>
+                    <th scope="col" aria-sort={sortKey === "teacher" ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}>
+                      <button type="button" className="teacher-sort-button" onClick={() => {
+                        if (sortKey !== "teacher") { setSortKey("teacher"); setSortDirection("asc"); }
+                        else if (sortDirection === "asc") setSortDirection("desc");
+                        else { setSortKey("teacher"); setSortDirection("asc"); }
+                        setPage(1);
+                      }}>
+                        Teacher
+                        {sortKey === "teacher" && (
+                          <svg className="teacher-sort-icon" viewBox="0 0 12 12" aria-hidden="true">
+                            <path d={sortDirection === "asc" ? "m2 7 4-4 4 4" : "m2 5 4 4 4-4"} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                      </button>
+                    </th>
+                    <th scope="col" aria-sort={sortKey === "status" ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}>
+                      <button type="button" className="teacher-sort-button" onClick={() => { setSortKey("status"); setSortDirection(sortKey === "status" && sortDirection === "asc" ? "desc" : "asc"); setPage(1); }}>
+                        Status
+                        {sortKey === "status" && <svg className="teacher-sort-icon" viewBox="0 0 12 12" aria-hidden="true"><path d={sortDirection === "asc" ? "m2 7 4-4 4 4" : "m2 5 4 4 4-4"} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+                      </button>
+                    </th>
+                    <th scope="col">Advisory Class</th>
+                    <th scope="col" aria-sort={sortKey === "workload" ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}>
+                      <button type="button" className="teacher-sort-button" onClick={() => { setSortKey("workload"); setSortDirection(sortKey === "workload" && sortDirection === "asc" ? "desc" : "asc"); setPage(1); }}>
+                        Workload
+                        {sortKey === "workload" && <svg className="teacher-sort-icon" viewBox="0 0 12 12" aria-hidden="true"><path d={sortDirection === "asc" ? "m2 7 4-4 4 4" : "m2 5 4 4 4-4"} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+                      </button>
+                    </th>
+                    <th scope="col" className="teacher-actions-column">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredTeachers.map((teacher) => (
+                  {paginatedTeachers.map((teacher) => (
                     <tr
                       key={teacher.uid}
                       className={
                         selectedTeacherUid === teacher.uid ? "selected" : ""
                       }
+                      tabIndex={0}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setSelectedTeacherUid(teacher.uid);
+                        }
+                      }}
+                      onClick={() => setSelectedTeacherUid(teacher.uid)}
                     >
                       <td>
                         <button
@@ -579,32 +798,55 @@ export default function Teachers() {
                           className="teacher-select-button"
                           onClick={() => setSelectedTeacherUid(teacher.uid)}
                         >
-                          <strong>{teacher.display_name || "Unnamed teacher"}</strong>
-                          <span>{teacher.email || "No email"}</span>
-                          <small>Employee ID: {teacher.employee_id || "—"}</small>
+                          <strong className={teacher.display_name ? "" : "muted-italic"}>{teacher.display_name || "Unnamed teacher"}</strong>
+                          <span title={teacher.email || "Not set"}>{teacher.email || "Not set"}</span>
+                          <small title={teacher.employee_id || "Not set"}>{teacher.employee_id ? `ID: ${teacher.employee_id}` : "ID: Not set"}</small>
                         </button>
                       </td>
                       <td>
                         <span
-                          className={`teacher-account-status ${teacher.status.toLowerCase().replaceAll(" ", "-")}`}
+                          className={`teacher-account-status ${teacher.disabled ? "inactive" : "active"}`}
                         >
-                          {teacher.status}
+                          {teacher.disabled ? "Inactive" : "Active"}
                         </span>
+                        {isProfileIncomplete(teacher.profile_status) && (
+                          <span className="teacher-profile-badge">Profile incomplete</span>
+                        )}
                       </td>
                       <td>
                         {teacher.advisoryClasses.length
-                          ? teacher.advisoryClasses
-                              .map((schoolClass) => schoolClass.name)
-                              .join(", ")
-                          : "—"}
+                          ? `${teacher.advisoryClasses[0].grade_level || ""} - ${teacher.advisoryClasses[0].section || teacher.advisoryClasses[0].name}${teacher.advisoryClasses.length > 1 ? ` +${teacher.advisoryClasses.length - 1}` : ""}`
+                          : <span className="muted-text">None</span>}
                       </td>
-                      <td>{teacher.sectionCount}</td>
-                      <td>{teacher.assignmentCount}</td>
+                      <td>
+                        {teacher.assignmentCount
+                          ? <>
+                              <span className="teacher-workload teacher-workload-long">{teacher.sectionCount} section{teacher.sectionCount === 1 ? "" : "s"} · {teacher.assignmentCount} subject{teacher.assignmentCount === 1 ? "" : "s"}</span>
+                              <span className="teacher-workload teacher-workload-short">{teacher.sectionCount} sec · {teacher.assignmentCount} subj</span>
+                            </>
+                          : <span className="muted-text">No assignments</span>}
+                      </td>
+                      <td>
+                        <button type="button" className="teacher-row-menu" aria-label={`More actions for ${teacher.display_name || "Unnamed teacher"}`} title="More actions">
+                          <svg viewBox="0 0 20 20" aria-hidden="true">
+                            <circle cx="4" cy="10" r="1.25" fill="currentColor" />
+                            <circle cx="10" cy="10" r="1.25" fill="currentColor" />
+                            <circle cx="16" cy="10" r="1.25" fill="currentColor" />
+                          </svg>
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+          )}
+          {!loading && !loadError && filteredTeachers.length > PAGE_SIZE && (
+            <nav className="teachers-pagination" aria-label="Teacher directory pagination">
+              <button type="button" className="secondary-button" disabled={page === 1} onClick={() => setPage((value) => value - 1)}>Previous</button>
+              <span>Page {page} of {Math.ceil(filteredTeachers.length / PAGE_SIZE)}</span>
+              <button type="button" className="secondary-button" disabled={page >= Math.ceil(filteredTeachers.length / PAGE_SIZE)} onClick={() => setPage((value) => value + 1)}>Next</button>
+            </nav>
           )}
         </section>
 
@@ -617,6 +859,7 @@ export default function Teachers() {
                 className="primary-button"
                 onClick={() => openAssignmentDialog()}
                 disabled={!isTeacherActive(selectedTeacher)}
+                title={isProfileIncomplete(selectedTeacher.profile_status) ? "Complete this teacher's profile first." : undefined}
               >
                 Assign Subject
               </button>
@@ -626,6 +869,16 @@ export default function Teachers() {
             <div className="empty-state"><p>Loading teacher details...</p></div>
           ) : selectedTeacher ? (
             <div className="teacher-details-content">
+              {isProfileIncomplete(selectedTeacher.profile_status) && (
+                <div className="teacher-incomplete-alert" role="alert">
+                  <svg className="teacher-alert-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M10 2.5 18 17H2L10 2.5Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
+                    <path d="M10 7v4.5M10 14.2v.1" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                  </svg>
+                  <span>This teacher has no profile yet. Complete the profile before assigning subjects or making them an adviser.</span>
+                  <a className="secondary-button" href={`/admin/users?edit=${encodeURIComponent(selectedTeacher.uid)}&role=teacher`}>Complete profile</a>
+                </div>
+              )}
               <dl className="teacher-profile">
                 <div>
                   <dt>Name</dt>
@@ -633,28 +886,29 @@ export default function Teachers() {
                 </div>
                 <div>
                   <dt>Email</dt>
-                  <dd>{selectedTeacher.email || "—"}</dd>
+                  <dd>{selectedTeacher.email || "Not set"}</dd>
                 </div>
                 <div>
                   <dt>Employee ID</dt>
-                  <dd>{selectedTeacher.employee_id || "—"}</dd>
+                  <dd>{selectedTeacher.employee_id || "Not set"}</dd>
                 </div>
                 <div>
-                  <dt>Account</dt>
-                  <dd>{selectedTeacher.status}</dd>
+                  <dt>Account Status</dt>
+                  <dd>{selectedTeacher.disabled ? "Inactive" : "Active"}</dd>
                 </div>
               </dl>
 
               <div className="teacher-detail-heading">
                 <h4>Advisory Classes</h4>
-                <span>Primary adviser role</span>
+                <span>{schoolYear}</span>
               </div>
               {advisoryClasses.length ? (
                 <ul className="teacher-advisory-list">
                   {advisoryClasses.map((schoolClass) => (
                     <li key={schoolClass.id}>
-                      <strong>{schoolClass.grade_level} - {schoolClass.section}</strong>
-                      <span>{schoolClass.status}</span>
+                      <a href={`/admin/classes?class=${encodeURIComponent(schoolClass.id)}&selected=${encodeURIComponent(schoolClass.id)}`}>
+                        <strong>{schoolClass.grade_level} - {schoolClass.section}</strong>
+                      </a>
                     </li>
                   ))}
                 </ul>
@@ -724,7 +978,7 @@ export default function Teachers() {
                               <div className="teacher-assignment-actions">
                                 <button
                                   type="button"
-                                  className="subject-action-button"
+                                  className="secondary-button"
                                   onClick={() => openAssignmentDialog(assignment)}
                                   disabled={!canReassign}
                                 >
@@ -732,7 +986,7 @@ export default function Teachers() {
                                 </button>
                                 <button
                                   type="button"
-                                  className="subject-action-button"
+                                  className="secondary-button"
                                   onClick={() => changeAssignmentStatus(assignment)}
                                   disabled={
                                     changingAssignmentId === assignment.id ||
@@ -821,10 +1075,19 @@ export default function Teachers() {
                   }}
                   required
                 >
-                  <option value="">Select an active teacher</option>
-                  {eligibleTeachers.map((teacher) => (
-                    <option key={teacher.uid} value={teacher.uid}>
-                      {teacher.display_name || teacher.email} · {teacher.employee_id || "No employee ID"}
+                  <option value="">Select a teacher</option>
+                  {teachers.filter((teacher) => teacher.role === "teacher").map((teacher) => (
+                    <option
+                      key={teacher.uid}
+                      value={teacher.uid}
+                      disabled={!isTeacherActive(teacher)}
+                    >
+                      {teacher.display_name || teacher.email || "Unnamed teacher"}
+                      {!isTeacherActive(teacher)
+                        ? isProfileIncomplete(teacher.profile_status)
+                          ? " · Profile incomplete"
+                          : " · Inactive"
+                        : ` · ${teacher.employee_id || "No employee ID"}`}
                     </option>
                   ))}
                 </select>
@@ -894,7 +1157,9 @@ export default function Teachers() {
                   })}
                 </select>
               </label>
-              {assignmentSubjectId && !teacherEligibleForSubject && (
+              {assignmentTeacherUid &&
+                assignmentSubjectId &&
+                !teacherEligibleForSubject && (
                 <p className="form-message error" role="status">
                   This teacher is not eligible for this subject. Update the
                   teacher&apos;s eligibility in Subjects, then retry.
@@ -937,3 +1202,4 @@ export default function Teachers() {
     </PortalLayout>
   );
 }
+import { isProfileIncomplete } from "../../utils/profileStatus.js";

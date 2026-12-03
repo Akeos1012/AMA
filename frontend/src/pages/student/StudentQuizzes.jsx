@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import StudentNavigation from "../../components/navigation/StudentNavigation.jsx";
 import { authenticatedFetch } from "../../services/api.js";
 import {
   auth,
@@ -208,7 +207,6 @@ export default function StudentQuizzes() {
       pageClassName="page-student-quizzes"
       title="Available Quizzes"
       description="Complete quizzes published for your class."
-      navigation={<StudentNavigation activePath="/student/quizzes" />}
     >
       <section className="student-quizzes" aria-labelledby="student-quizzes-heading">
         <div className="section-header">

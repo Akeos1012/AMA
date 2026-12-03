@@ -1,26 +1,16 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import {
-  auth,
-  getIdTokenResult,
-  onAuthStateChanged,
-  sendPasswordResetEmail,
-} from "../../services/firebase.js";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { auth, getIdTokenResult, onAuthStateChanged, sendPasswordResetEmail } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import AdminNavigation from "../../components/navigation/AdminNavigation.jsx";
 import { parseUserCsv, userGrades } from "./users/userCsv.js";
 import UserAccountDialog from "./users/UserAccountDialog.jsx";
 import UsersCsvPreview from "./users/UsersCsvPreview.jsx";
+import { isProfileIncomplete } from "../../utils/profileStatus.js";
 import "./Users.css";
 
 const USERS_ENDPOINT = "/api/admin/users";
-const USERS_PER_PAGE = 15;
+const USERS_PER_PAGE = 10;
+
 const emptyForm = {
   role: "",
   name: "",
@@ -31,956 +21,417 @@ const emptyForm = {
   sex: "",
   employee_id: "",
   department_subject: "",
+  disabled: false,
 };
 
-function getCreateErrorMessage(status, detail) {
-  if (status === 409 && /student id/i.test(detail)) {
-    return "A student with this Student ID already exists.";
-  }
-  if (status === 409 && /employee id/i.test(detail)) {
-    return "A teacher with this Employee ID already exists.";
-  }
-  if (status === 409 && /email/i.test(detail)) {
-    return "An account with this email already exists.";
-  }
-  if (status === 401) {
-    return "Your session is invalid or expired. Sign in again and retry.";
-  }
-  if (status === 403) {
-    return "You are not authorized to create accounts.";
-  }
-  if (status === 422) {
-    return "Check the account details and complete all required fields.";
-  }
-  if (status >= 500) {
-    return "The server could not create the account. Please try again.";
-  }
-  return "Unable to create the account. Check the details and try again.";
+function formatDate(timestamp) {
+  if (!timestamp) return "Not set";
+  const date = new Date(typeof timestamp === "number" ? timestamp : String(timestamp));
+  return Number.isNaN(date.getTime()) ? "Not set" : new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" }).format(date);
 }
 
-function formatCreatedDate(timestamp) {
-  if (timestamp === null || timestamp === undefined || timestamp === "") {
-    return "—";
-  }
-  const date = new Date(
-    typeof timestamp === "number" ? timestamp : String(timestamp),
-  );
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(date);
+function roleLabel(role) {
+  return role === "student" ? "Student" : role === "teacher" ? "Teacher" : role === "admin" ? "Admin" : "Not set";
 }
 
-function getRoleLabel(role) {
-  if (role === "student") return "Student";
-  if (role === "teacher") return "Teacher";
-  if (role === "admin") return "Admin";
-  return "—";
+function readParams() {
+  const params = new URLSearchParams(window.location.search);
+  const role = ["student", "teacher", "admin"].includes(params.get("role")) ? params.get("role") : "";
+  const status = ["active", "inactive", "profile"].includes(params.get("status")) ? params.get("status") : "";
+  const grade = userGrades.includes(params.get("grade")) ? params.get("grade") : "";
+  const sort = ["name", "role", "status", "created"].includes(params.get("sort")) ? params.get("sort") : "created";
+  const direction = ["asc", "desc"].includes(params.get("dir")) ? params.get("dir") : "desc";
+  const page = Math.max(1, Number.parseInt(params.get("page") || "1", 10) || 1);
+  return { search: params.get("q") || "", role, status, grade, sort, direction, page };
 }
 
-function UsersPage() {
+function getPageNumbers(page, count) {
+  if (count <= 7) return Array.from({ length: count }, (_, index) => index + 1);
+  const values = [1, count, page - 1, page, page + 1].filter((value) => value >= 1 && value <= count);
+  return [...new Set(values)].sort((a, b) => a - b);
+}
+
+export default function UsersPage() {
+  const initial = useMemo(readParams, []);
   const [users, setUsers] = useState([]);
-  const [usersLoading, setUsersLoading] = useState(true);
-  const [usersError, setUsersError] = useState("");
-  const [searchTerm, setSearchTerm] = useState("");
-  const [roleFilter, setRoleFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [gradeFilter, setGradeFilter] = useState("");
-  const [currentPage, setCurrentPage] = useState(1);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [searchInput, setSearchInput] = useState(initial.search);
+  const [search, setSearch] = useState(initial.search);
+  const [roleFilter, setRoleFilter] = useState(initial.role);
+  const [statusFilter, setStatusFilter] = useState(initial.status);
+  const [gradeFilter, setGradeFilter] = useState(initial.grade);
+  const [sortKey, setSortKey] = useState(initial.sort);
+  const [sortDirection, setSortDirection] = useState(initial.direction);
+  const [page, setPage] = useState(initial.page);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
+  const [form, setForm] = useState(emptyForm);
+  const [formError, setFormError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusUser, setStatusUser] = useState(null);
-  const [isUpdatingUser, setIsUpdatingUser] = useState(false);
-  const [resetUser, setResetUser] = useState(null);
-  const [resettingUserUid, setResettingUserUid] = useState("");
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [openMenuUid, setOpenMenuUid] = useState("");
+  const [message, setMessage] = useState(null);
   const [csvPreview, setCsvPreview] = useState(null);
   const [csvError, setCsvError] = useState("");
+  const [highlightUid, setHighlightUid] = useState("");
   const csvInputRef = useRef(null);
-  const [form, setForm] = useState(emptyForm);
-  const [createError, setCreateError] = useState("");
-  const [usersMessage, setUsersMessage] = useState(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const menuRef = useRef(null);
+  const menuToggleRef = useRef(null);
+  const modalTriggerRef = useRef(null);
+  const loadRequestId = useRef(0);
 
-  const loadAdminUsers = useCallback(async (user) => {
-    if (!user) {
-      throw new Error("An authenticated user is required to load accounts.");
-    }
-
-    setUsersLoading(true);
-    setUsersError("");
-
+  const loadUsers = useCallback(async () => {
+    if (!auth.currentUser) return;
+    const requestId = ++loadRequestId.current;
+    setLoading(true);
+    setError("");
     try {
-      const response = await authenticatedFetch(user, USERS_ENDPOINT);
-
+      const response = await authenticatedFetch(auth.currentUser, USERS_ENDPOINT);
       if (!response.ok) {
-        throw new Error(`Failed to load users: ${response.status}`);
+        const body = await response.json().catch(() => ({}));
+        throw new Error(typeof body.detail === "string" ? body.detail : `Could not load users (${response.status}).`);
       }
-
-      const responseUsers = await response.json();
-      if (!Array.isArray(responseUsers)) {
-        throw new Error("The users endpoint returned an unexpected response.");
+      const data = await response.json();
+      if (requestId === loadRequestId.current) {
+        setUsers(Array.isArray(data) ? data : []);
       }
-
-      setUsers(responseUsers);
-    } catch (error) {
-      console.error("Could not load admin users:", error);
-      setUsersError("Unable to load users. Please try again.");
+    } catch (loadError) {
+      if (requestId === loadRequestId.current) {
+        setError(loadError.message || "Could not load users.");
+      }
     } finally {
-      setUsersLoading(false);
+      if (requestId === loadRequestId.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    let isMounted = true;
+    let mounted = true;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!user) { window.location.replace("/login"); return; }
+      const token = await getIdTokenResult(user, true).catch(() => null);
+      if (!token || token.claims.role !== "admin") { window.location.replace("/login?notice=unconfigured"); return; }
+      if (mounted) await loadUsers();
+    });
+    return () => { mounted = false; unsubscribe(); };
+  }, [loadUsers]);
 
-    const unsubscribe = onAuthStateChanged(
-      auth,
-      async (user) => {
-        if (!user) {
-          window.location.replace("/login");
-          return;
-        }
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setSearch(searchInput), 300);
+    return () => window.clearTimeout(timeout);
+  }, [searchInput]);
 
-        try {
-          const tokenResult = await getIdTokenResult(user, true);
-          if (tokenResult.claims.role !== "admin") {
-            window.location.replace("/login?notice=unconfigured");
-            return;
-          }
+  useEffect(() => {
+    setPage(1);
+  }, [search, roleFilter, statusFilter, gradeFilter]);
 
-          if (isMounted) {
-            await loadAdminUsers(user);
-          }
-        } catch (error) {
-          console.error("Admin authentication check failed:", error);
-          window.location.replace("/login");
-        }
-      },
-      (error) => {
-        console.error("Admin authentication check failed:", error);
-        window.location.replace("/login");
-      },
-    );
+  useEffect(() => {
+    const params = new URLSearchParams();
+    if (search) params.set("q", search);
+    if (roleFilter) params.set("role", roleFilter);
+    if (statusFilter) params.set("status", statusFilter);
+    if (gradeFilter) params.set("grade", gradeFilter);
+    if (sortKey !== "created") params.set("sort", sortKey);
+    if (sortKey === "created" ? sortDirection !== "desc" : true) params.set("dir", sortDirection);
+    if (page !== 1) params.set("page", String(page));
+    const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}`;
+    window.history.replaceState({}, "", next);
+  }, [search, roleFilter, statusFilter, gradeFilter, sortKey, sortDirection, page]);
 
-    return () => {
-      isMounted = false;
-      unsubscribe();
+  useEffect(() => {
+    if (!openMenuUid) return undefined;
+    const outside = (event) => {
+      if (!menuRef.current?.contains(event.target)) setOpenMenuUid("");
     };
-  }, [loadAdminUsers]);
+    const escape = (event) => {
+      if (event.key === "Escape") {
+        setOpenMenuUid("");
+        menuToggleRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [openMenuUid]);
 
-  const filteredUsers = useMemo(() => {
-    const normalizedSearch = searchTerm.toLowerCase().trim();
+  useEffect(() => {
+    if (!isModalOpen && !statusUser) modalTriggerRef.current?.focus();
+  }, [isModalOpen, statusUser]);
 
-    return users.filter((user) => {
-      const searchableValues = [
-        user.display_name,
-        user.email,
-        user.student_id,
-        user.employee_id,
-      ];
-      const matchesSearch = searchableValues.some((value) =>
-        String(value ?? "").toLowerCase().includes(normalizedSearch),
-      );
+  const filtered = useMemo(() => {
+    const term = search.toLowerCase().trim();
+    const result = users.filter((user) => {
+      const id = user.role === "student" ? user.student_id : user.role === "teacher" ? user.employee_id : "";
+      const matchesSearch = !term || [user.display_name, user.email, id].some((value) => String(value || "").toLowerCase().includes(term));
       const matchesRole = !roleFilter || user.role === roleFilter;
-      const matchesStatus =
-        !statusFilter ||
-        (statusFilter === "disabled" ? user.disabled : !user.disabled);
-      const matchesGrade =
-        !gradeFilter ||
-        (user.role === "student" && user.grade_level === gradeFilter);
-
+      const matchesStatus = !statusFilter ||
+        (statusFilter === "active" ? !user.disabled : statusFilter === "inactive" ? user.disabled : isProfileIncomplete(user.profile_status));
+      const matchesGrade = !gradeFilter || (roleFilter === "student" && user.role === "student" && user.grade_level === gradeFilter);
       return matchesSearch && matchesRole && matchesStatus && matchesGrade;
     });
-  }, [gradeFilter, roleFilter, searchTerm, statusFilter, users]);
+    result.sort((a, b) => {
+      let first;
+      let second;
+      if (sortKey === "name") {
+        first = (a.display_name || "").toLowerCase() || (a.email || "").toLowerCase();
+        second = (b.display_name || "").toLowerCase() || (b.email || "").toLowerCase();
+      } else if (sortKey === "role") {
+        first = roleLabel(a.role); second = roleLabel(b.role);
+      } else if (sortKey === "status") {
+        first = a.disabled ? "Inactive" : "Active"; second = b.disabled ? "Inactive" : "Active";
+      } else {
+        first = Number(a.created_at || 0); second = Number(b.created_at || 0);
+      }
+      const compared = typeof first === "number" ? first - second : String(first).localeCompare(String(second));
+      return sortDirection === "asc" ? compared : -compared;
+    });
+    return result;
+  }, [users, search, roleFilter, statusFilter, gradeFilter, sortKey, sortDirection]);
 
-  const pageCount = Math.max(
-    1,
-    Math.ceil(filteredUsers.length / USERS_PER_PAGE),
-  );
-  const pageStart = (currentPage - 1) * USERS_PER_PAGE;
-  const visibleUsers = filteredUsers.slice(pageStart, pageStart + USERS_PER_PAGE);
-  const firstVisibleUser = filteredUsers.length ? pageStart + 1 : 0;
-  const lastVisibleUser = Math.min(
-    pageStart + USERS_PER_PAGE,
-    filteredUsers.length,
-  );
+  useEffect(() => {
+    if (roleFilter !== "student" && gradeFilter) setGradeFilter("");
+  }, [roleFilter, gradeFilter]);
+
+  const pageCount = Math.max(1, Math.ceil(filtered.length / USERS_PER_PAGE));
+  useEffect(() => { if (page > pageCount) setPage(pageCount); }, [page, pageCount]);
+  const visible = filtered.slice((page - 1) * USERS_PER_PAGE, page * USERS_PER_PAGE);
   const totalStudents = users.filter((user) => user.role === "student").length;
   const totalTeachers = users.filter((user) => user.role === "teacher").length;
-  const totalDisabled = users.filter((user) => user.disabled).length;
-  const pageNumbers = [
-    ...new Set(
-      [1, pageCount, currentPage - 1, currentPage, currentPage + 1].filter(
-        (page) => page >= 1 && page <= pageCount,
-      ),
-    ),
-  ].sort((first, second) => first - second);
+  const totalAdmins = users.filter((user) => user.role === "admin").length;
+  const totalInactive = users.filter((user) => user.disabled).length;
+  const incompleteCount = users.filter((user) => isProfileIncomplete(user.profile_status)).length;
+  const hasFilters = Boolean(search || roleFilter || statusFilter || gradeFilter);
 
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [gradeFilter, roleFilter, searchTerm, statusFilter]);
+  function clearFilters() {
+    setSearchInput("");
+    setSearch("");
+    setRoleFilter("");
+    setStatusFilter("");
+    setGradeFilter("");
+  }
 
-  useEffect(() => {
-    if (currentPage > pageCount) setCurrentPage(pageCount);
-  }, [currentPage, pageCount]);
+  function setCardFilter(kind) {
+    if (kind === "total") { setRoleFilter(""); setStatusFilter(""); }
+    if (kind === "student" || kind === "teacher" || kind === "admin") { setRoleFilter(kind); setStatusFilter(""); }
+    if (kind === "inactive") { setStatusFilter("inactive"); setRoleFilter(""); }
+  }
 
-  function openCreateUserDialog() {
+  function changeSort(nextKey) {
+    if (sortKey !== nextKey) { setSortKey(nextKey); setSortDirection("asc"); }
+    else if (sortDirection === "asc") setSortDirection("desc");
+    else { setSortKey("created"); setSortDirection("desc"); }
+    setPage(1);
+  }
+
+  function openCreate(event) {
+    modalTriggerRef.current = event.currentTarget;
     setEditingUser(null);
     setForm(emptyForm);
-    setCreateError("");
-    setUsersMessage(null);
+    setFormError("");
     setIsModalOpen(true);
   }
 
-  function closeCreateUserDialog() {
-    setIsModalOpen(false);
-    setEditingUser(null);
-    setForm(emptyForm);
-    setCreateError("");
-  }
-
-  function openEditUserDialog(user) {
-    if (user.role !== "student" && user.role !== "teacher") return;
+  function openEdit(user, event, focusedField = "") {
+    modalTriggerRef.current = event?.currentTarget || null;
     setEditingUser(user);
     setForm({
-      ...emptyForm,
       role: user.role,
-      name: user.display_name ?? "",
-      email: user.email ?? "",
-      student_id: user.student_id ?? "",
-      grade_level: user.grade_level ?? "",
-      section: user.section ?? "",
-      sex: user.sex ?? "",
-      employee_id: user.employee_id ?? "",
-      department_subject: user.department_subject ?? "",
+      name: user.display_name || "",
+      email: user.email || "",
+      student_id: user.student_id || "",
+      grade_level: user.grade_level || "",
+      section: user.section || "",
+      sex: user.sex || "",
+      employee_id: user.employee_id || "",
+      department_subject: user.department_subject || "",
+      disabled: Boolean(user.disabled),
     });
-    setCreateError("");
-    setUsersMessage(null);
+    setFormError("");
     setIsModalOpen(true);
   }
 
-  function updateForm(event) {
-    const { name, value } = event.target;
-    setForm((currentForm) => ({ ...currentForm, [name]: value }));
-  }
+  function closeDialog() { setIsModalOpen(false); setEditingUser(null); setForm(emptyForm); setFormError(""); }
 
-  async function handleCreateUser(event) {
+  async function submitAccount(event) {
     event.preventDefault();
-    setCreateError("");
+    setFormError("");
+    const name = form.name.trim();
+    if (name.length < 2 || name.length > 100) { setFormError("Full name must be between 2 and 100 characters."); document.getElementById("user-name")?.focus(); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim())) { setFormError("Enter a valid email address."); document.getElementById("user-email")?.focus(); return; }
     setIsSubmitting(true);
-
-    const requestBody = {
-      name: form.name.trim(),
-      email: form.email.trim(),
-      role: form.role,
-    };
-
-    if (form.role === "student") {
-      requestBody.student_id = form.student_id.trim();
-      requestBody.grade_level = form.grade_level;
-      requestBody.section = form.section.trim();
-      requestBody.sex = form.sex;
-    } else if (form.role === "teacher") {
-      requestBody.employee_id = form.employee_id.trim();
-      requestBody.department_subject = form.department_subject.trim();
-    }
-
     try {
-      const user = auth.currentUser;
-      if (!user) {
-        setCreateError("Your session has expired. Sign in again and retry.");
-        return;
+      const body = {
+        name,
+        email: form.email.trim(),
+        role: form.role,
+        ...(form.role === "student" ? { student_id: form.student_id.trim(), grade_level: form.grade_level, section: form.section.trim(), sex: form.sex } : {}),
+        ...(form.role === "teacher" ? { employee_id: form.employee_id.trim(), department_subject: form.department_subject.trim() } : {}),
+      };
+      if (editingUser) {
+        body.disabled = form.disabled;
+        const response = await authenticatedFetch(auth.currentUser, `${USERS_ENDPOINT}/${encodeURIComponent(editingUser.uid)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.detail || "Account update failed."); }
+        setMessage({ type: "success", text: "Account updated." });
+      } else {
+        const response = await authenticatedFetch(auth.currentUser, USERS_ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.detail || "Account creation failed."); }
+        setHighlightUid((await response.json()).uid);
+        setMessage({ type: "success", text: "Account created." });
       }
-
-      const response = await authenticatedFetch(user, USERS_ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody),
-      });
-      if (!response.ok) {
-        let detail = "";
-        try {
-          const responseBody = await response.json();
-          detail =
-            typeof responseBody.detail === "string" ? responseBody.detail : "";
-        } catch {
-          // Keep the status-specific message when the response is not JSON.
-        }
-        setCreateError(getCreateErrorMessage(response.status, detail));
-        return;
-      }
-
-      const createdRole = form.role === "student" ? "Student" : "Teacher";
-      let resetEmailFailed = false;
-      try {
-        await sendPasswordResetEmail(auth, requestBody.email);
-      } catch (error) {
-        console.error(
-          "Account was created, but the password reset email failed:",
-          error,
-        );
-        resetEmailFailed = true;
-      }
-
-      setForm(emptyForm);
-      setIsModalOpen(false);
-      setUsersMessage({
-        type: resetEmailFailed ? "error" : "success",
-        text: resetEmailFailed
-          ? `${createdRole} account created, but the password setup email could not be sent. Use Send Reset Email to retry.`
-          : `${createdRole} account created. Password setup instructions were sent to ${requestBody.email}.`,
-      });
-      await loadAdminUsers(user);
-    } catch (error) {
-      console.error("Account creation request failed:", error);
-      setCreateError(
-        "Could not reach the server. Check your connection and try again.",
-      );
+      closeDialog();
+      await loadUsers();
+      window.setTimeout(() => setHighlightUid(""), 3000);
+    } catch (submitError) {
+      setFormError(submitError.message || "The server could not complete the request.");
     } finally {
       setIsSubmitting(false);
     }
   }
 
-    async function handleEditUser(event) {
-      event.preventDefault();
-      if (!editingUser || editingUser.role === "admin") return;
-      setCreateError("");
-      setIsSubmitting(true);
+  async function confirmStatus() {
+    if (!statusUser) return;
+    setIsUpdating(true);
+    try {
+      const response = await authenticatedFetch(auth.currentUser, `${USERS_ENDPOINT}/${encodeURIComponent(statusUser.uid)}/status`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ disabled: !statusUser.disabled }) });
+      if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.detail || "Status update failed."); }
+      setMessage({ type: "success", text: statusUser.disabled ? "Account activated." : "Account deactivated." });
+      setStatusUser(null);
+      await loadUsers();
+    } catch (statusError) {
+      setMessage({ type: "error", text: statusError.message });
+    } finally { setIsUpdating(false); }
+  }
 
-      const requestBody = {
-        name: form.name.trim(),
-        email: form.email.trim(),
-      };
-      if (editingUser.role === "student") {
-        requestBody.student_id = form.student_id.trim();
-        requestBody.grade_level = form.grade_level;
-        requestBody.section = form.section.trim();
-        requestBody.sex = form.sex;
-      } else {
-        requestBody.employee_id = form.employee_id.trim();
-        requestBody.department_subject = form.department_subject.trim();
-      }
-
-      try {
-        const user = auth.currentUser;
-        if (!user) throw new Error("Your session has expired. Sign in again.");
-        const response = await authenticatedFetch(
-          user,
-          `${USERS_ENDPOINT}/${encodeURIComponent(editingUser.uid)}`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(requestBody),
-          },
-        );
-        if (!response.ok) {
-          let detail = "";
-          try {
-            const responseBody = await response.json();
-            detail =
-              typeof responseBody.detail === "string" ? responseBody.detail : "";
-          } catch {
-            // Fall back to a status-specific message for non-JSON responses.
-          }
-          setCreateError(getCreateErrorMessage(response.status, detail));
-          return;
-        }
-
-        const editedRole = getRoleLabel(editingUser.role);
-        closeCreateUserDialog();
-        setUsersMessage({
-          type: "success",
-          text: `${editedRole} account updated successfully.`,
-        });
-        await loadAdminUsers(user);
-      } catch (error) {
-        console.error("Account update request failed:", error);
-        setCreateError(
-          "Could not update the account. Check your connection and try again.",
-        );
-      } finally {
-        setIsSubmitting(false);
-      }
+  async function sendReset(user) {
+    setOpenMenuUid("");
+    try {
+      const response = await authenticatedFetch(auth.currentUser, `${USERS_ENDPOINT}/${encodeURIComponent(user.uid)}/password-reset`, { method: "POST" });
+      if (!response.ok) { const data = await response.json().catch(() => ({})); throw new Error(data.detail || "Unable to send the password reset email."); }
+      const target = await response.json();
+      await sendPasswordResetEmail(auth, target.email);
+      setMessage({ type: "success", text: `Password reset email sent to ${target.email}.` });
+    } catch (resetError) {
+      setMessage({ type: "error", text: resetError.code ? (resetError.code === "auth/invalid-email" ? "The account email is invalid." : "Unable to send the password reset email. Please try again.") : resetError.message });
     }
+  }
 
-    async function confirmUserStatusChange() {
-      if (!statusUser || statusUser.role === "admin") return;
-      setIsUpdatingUser(true);
-      try {
-        const user = auth.currentUser;
-        if (!user) throw new Error("Your session has expired. Sign in again.");
-        const disabled = !statusUser.disabled;
-        const response = await authenticatedFetch(
-          user,
-          `${USERS_ENDPOINT}/${encodeURIComponent(statusUser.uid)}/status`,
-          {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ disabled }),
-          },
-        );
-        if (!response.ok) {
-          const responseBody = await response.json().catch(() => ({}));
-          throw new Error(
-            typeof responseBody.detail === "string"
-              ? responseBody.detail
-              : `Status update failed (${response.status}).`,
-          );
-        }
-        setUsersMessage({
-          type: "success",
-          text: `${statusUser.display_name ?? "User"} ${
-            disabled ? "disabled" : "enabled"
-          } successfully.`,
-        });
-        setStatusUser(null);
-        await loadAdminUsers(user);
-      } catch (error) {
-        console.error("User status update failed:", error);
-        setUsersMessage({
-          type: "error",
-          text: error.message || "Could not update the account status.",
-        });
-      } finally {
-        setIsUpdatingUser(false);
-      }
-    }
+  function handleCsv(file) {
+    setCsvError("");
+    setCsvPreview(null);
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".csv")) { setCsvError("Choose a CSV file."); return; }
+    if (file.size > 5 * 1024 * 1024) { setCsvError("CSV files must be 5 MB or smaller."); return; }
+    file.text().then((text) => setCsvPreview(parseUserCsv(text, file.name))).catch((parseError) => setCsvError(parseError.message || "Could not read this CSV file."));
+  }
 
-    async function confirmPasswordReset() {
-      if (!resetUser || resettingUserUid) return;
-      const targetUser = resetUser;
-      setResettingUserUid(targetUser.uid);
-      setUsersMessage(null);
+  const sortHeader = (key, label) => (
+    <th scope="col" aria-sort={sortKey === key ? (sortDirection === "asc" ? "ascending" : "descending") : "none"}>
+      <button type="button" className="users-sort-button" onClick={() => changeSort(key)}>
+        {label}
+        {sortKey === key && <svg viewBox="0 0 12 12" aria-hidden="true"><path d={sortDirection === "asc" ? "m2 7 4-4 4 4" : "m2 5 4 4 4-4"} fill="none" stroke="currentColor" strokeWidth="1.5" /></svg>}
+      </button>
+    </th>
+  );
 
-      try {
-        const adminUser = auth.currentUser;
-        if (!adminUser) {
-          throw new Error("Your session has expired. Sign in again and retry.");
-        }
-
-        const response = await authenticatedFetch(
-          adminUser,
-          `${USERS_ENDPOINT}/${encodeURIComponent(targetUser.uid)}/password-reset`,
-          { method: "POST" },
-        );
-        if (!response.ok) {
-          if (response.status === 401) {
-            throw new Error("Your session has expired. Sign in again and retry.");
-          }
-          if (response.status === 403) {
-            throw new Error("Password resets are not allowed for this account.");
-          }
-          if (response.status === 404) {
-            throw new Error("The user account could not be found.");
-          }
-          throw new Error("Unable to verify the account's registered email.");
-        }
-
-        const target = await response.json();
-        if (typeof target.email !== "string" || !target.email) {
-          throw new Error("The account does not have a valid registered email.");
-        }
-        await sendPasswordResetEmail(auth, target.email);
-        setUsersMessage({
-          type: "success",
-          text: `Password reset email sent to ${targetUser.display_name || "the user"}.`,
-        });
-        setResetUser(null);
-      } catch (error) {
-        console.error("Could not send password reset email.");
-        const firebaseErrorMessages = {
-          "auth/network-request-failed":
-            "Network error while sending the reset email. Please try again.",
-          "auth/too-many-requests":
-            "Too many reset attempts. Wait a while before trying again.",
-          "auth/user-not-found":
-            "The registered account could not be found in Firebase Authentication.",
-          "auth/invalid-email":
-            "The account email is invalid. Update the account email and try again.",
-        };
-        setUsersMessage({
-          type: "error",
-          text:
-            firebaseErrorMessages[error.code] ||
-            (error.code ? "" : error.message) ||
-            "Unable to send the password reset email. Please try again.",
-        });
-      } finally {
-        setResettingUserUid("");
-      }
-    }
-
-    async function handleCsvFileChange(event) {
-      const file = event.target.files?.[0];
-      event.target.value = "";
-      if (!file) return;
-      setCsvError("");
-      setCsvPreview(null);
-      try {
-        setCsvPreview(parseUserCsv(await file.text(), file.name));
-      } catch (error) {
-        setCsvError(error.message || "Could not read this CSV file.");
-      }
-    }
+  const cards = [
+    ["total", "Total Users", users.length],
+    ["student", "Students", totalStudents],
+    ["teacher", "Teachers", totalTeachers],
+    ["admin", "Admins", totalAdmins],
+    ["inactive", "Inactive", totalInactive],
+  ];
 
   return (
-    <PortalLayout
-      role="admin"
-      pageClassName="page-admin-users"
-      title="Users"
-      description="Manage registered students, teachers, and administrators."
-      navigation={<AdminNavigation activePath="/admin/users" />}
-      headerAction={
-        <div className="users-header-actions">
-          <input
-            ref={csvInputRef}
-            className="users-csv-input"
-            type="file"
-            accept=".csv,text/csv"
-            onChange={handleCsvFileChange}
-            aria-label="Choose student CSV file"
-          />
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => csvInputRef.current?.click()}
-          >
-            Import CSV
-          </button>
-          <button
-            type="button"
-            id="create-user-button"
-            className="primary-button"
-            onClick={openCreateUserDialog}
-          >
-            + Create Account
-          </button>
-        </div>
-      }
+    <PortalLayout role="admin" pageClassName="page-admin-users" title="Users" description="Manage registered students, teachers, and administrators."
+      headerAction={<div className="users-header-actions">
+        <input ref={csvInputRef} className="users-csv-input" type="file" accept=".csv,text/csv" onChange={(event) => { handleCsv(event.target.files?.[0]); event.target.value = ""; }} />
+        <button type="button" className="secondary-button" onClick={() => csvInputRef.current?.click()}>Import CSV</button>
+        <button type="button" id="create-user-button" className="primary-button" onClick={openCreate}>+ Create Account</button>
+      </div>}
     >
-      <UserAccountDialog
-        isOpen={isModalOpen}
-        editingUser={editingUser}
-        form={form}
-        createError={createError}
-        isSubmitting={isSubmitting}
-        grades={userGrades}
-        editingRoleLabel={getRoleLabel(editingUser?.role ?? "")}
-        onClose={closeCreateUserDialog}
-        onFormChange={updateForm}
-        onCreate={handleCreateUser}
-        onEdit={handleEditUser}
-      />
-
       <div className="users-page">
+        <small className="users-summary-caption">Counts include all users, independent of filters.</small>
         <section className="users-summary-cards" aria-label="User account summary">
-          {[
-            ["Total Users", users.length],
-            ["Students", totalStudents],
-            ["Teachers", totalTeachers],
-            ["Disabled", totalDisabled],
-          ].map(([label, count]) => (
-            <article className="users-summary-card" key={label}>
-              <h3>{label}</h3>
-              <p>{usersLoading ? "—" : count}</p>
-            </article>
-          ))}
+          {cards.map(([kind, label, count]) => {
+            const active = kind === "total" ? !roleFilter && !statusFilter : kind === "inactive" ? statusFilter === "inactive" : roleFilter === kind;
+            return <button type="button" key={kind} className={`users-summary-card${active ? " active" : ""}`} aria-pressed={active} onClick={() => setCardFilter(kind)}>
+              <span>{label}</span><strong>{loading ? "—" : count}</strong>
+            </button>;
+          })}
         </section>
+
+        {incompleteCount > 0 && <div className="users-incomplete-alert"><span>{incompleteCount} {incompleteCount === 1 ? "user has" : "users have"} an incomplete profile.</span><button type="button" className="secondary-button" onClick={() => setStatusFilter("profile")}>Review</button></div>}
 
         <div className="users-toolbar" role="search">
-          <label className="users-search-field" htmlFor="user-search">
-            <span className="visually-hidden">Search name, email, or ID</span>
-            <input
-              type="search"
-              id="user-search"
-              placeholder="Search name, email, or ID..."
-              value={searchTerm}
-              onChange={(event) => setSearchTerm(event.target.value)}
-            />
-          </label>
-          <label>
-            <span className="visually-hidden">Filter by role</span>
-            <select
-              value={roleFilter}
-              onChange={(event) => setRoleFilter(event.target.value)}
-              aria-label="Filter by role"
-            >
-              <option value="">All Roles</option>
-              <option value="student">Student</option>
-              <option value="teacher">Teacher</option>
-              <option value="admin">Admin</option>
-            </select>
-          </label>
-          <label>
-            <span className="visually-hidden">Filter by status</span>
-            <select
-              value={statusFilter}
-              onChange={(event) => setStatusFilter(event.target.value)}
-              aria-label="Filter by status"
-            >
-              <option value="">All Status</option>
-              <option value="active">Active</option>
-              <option value="disabled">Disabled</option>
-            </select>
-          </label>
-          <label>
-            <span className="visually-hidden">Filter by grade</span>
-            <select
-              value={gradeFilter}
-              onChange={(event) => setGradeFilter(event.target.value)}
-              aria-label="Filter by grade"
-            >
-              <option value="">All Grades</option>
-              {userGrades.map((grade) => (
-                <option value={grade} key={grade}>
-                  {grade}
-                </option>
-              ))}
-            </select>
-          </label>
+          <label className="users-search-field" htmlFor="user-search"><span>Search</span><input id="user-search" type="search" placeholder="Search by name, email, or ID" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} /></label>
+          <label htmlFor="role-filter"><span>Role</span><select id="role-filter" value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)}><option value="">All Roles</option><option value="student">Student</option><option value="teacher">Teacher</option><option value="admin">Admin</option></select></label>
+          <label htmlFor="status-filter"><span>Status</span><select id="status-filter" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="">All Statuses</option><option value="active">Active</option><option value="inactive">Inactive</option><option value="profile">Profile Incomplete</option></select></label>
+          <label htmlFor="grade-filter"><span>Grade Level</span><select id="grade-filter" value={gradeFilter} disabled={roleFilter !== "student"} title={roleFilter !== "student" ? "Only applies to students." : undefined} onChange={(event) => setGradeFilter(event.target.value)}><option value="">All Grades</option>{userGrades.map((grade) => <option value={grade} key={grade}>{grade}</option>)}</select></label>
         </div>
+        {hasFilters && <button type="button" className="users-clear-filters" onClick={clearFilters}>Clear filters</button>}
+        {csvError && <p className="form-message error users-inline-message" role="alert">{csvError}</p>}
 
-        {csvError && (
-          <p className="form-message error users-inline-message" role="alert">
-            {csvError}
-          </p>
-        )}
-
-        <section className="users-container" id="users-container">
-          <div className="users-table-wrap">
-            <table className="users-table">
-              <thead>
-                <tr>
-                  <th scope="col">Name</th>
-                  <th scope="col">Email</th>
-                  <th scope="col">Role</th>
-                  <th scope="col">ID</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Created</th>
-                  <th scope="col">Password Reset</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {usersLoading ? (
-                  <tr>
-                    <td colSpan="8" className="users-table-message">
-                      Loading users...
-                    </td>
-                  </tr>
-                ) : usersError ? (
-                  <tr>
-                    <td colSpan="8" className="users-table-message" role="alert">
-                      {usersError}
-                      <button
-                        type="button"
-                        className="users-action-button"
-                        onClick={() => {
-                          if (auth.currentUser) loadAdminUsers(auth.currentUser);
-                        }}
-                      >
-                        Retry
-                      </button>
-                    </td>
-                  </tr>
-                ) : filteredUsers.length === 0 ? (
-                  <tr>
-                    <td colSpan="8" className="users-table-message">
-                      No users match your filters.
-                    </td>
-                  </tr>
-                ) : (
-                  visibleUsers.map((user) => {
-                    const editable =
-                      user.role === "student" || user.role === "teacher";
-                    const accountId =
-                      user.role === "student"
-                        ? user.student_id
-                        : user.role === "teacher"
-                          ? user.employee_id
-                          : null;
-                    return (
-                      <tr key={user.uid}>
-                        <td className="users-name">
-                          {user.display_name || "—"}
-                        </td>
-                        <td>{user.email || "—"}</td>
-                        <td>{getRoleLabel(user.role)}</td>
-                        <td>{accountId || "—"}</td>
-                        <td>
-                          <span
-                            className={`users-status ${
-                              user.disabled ? "disabled" : "active"
-                            }`}
-                          >
-                            {user.disabled ? "Disabled" : "Active"}
-                          </span>
-                        </td>
-                        <td>{formatCreatedDate(user.created_at)}</td>
-                        <td>
-                          {editable ? (
-                            <button
-                              type="button"
-                              className="users-action-button"
-                              disabled={
-                                Boolean(resettingUserUid) ||
-                                !user.email
-                              }
-                              onClick={() => {
-                                setUsersMessage(null);
-                                setResetUser(user);
-                              }}
-                            >
-                              {resettingUserUid === user.uid
-                                ? "Sending..."
-                                : "Send Reset Email"}
-                            </button>
-                          ) : (
-                            <span aria-label="Not available">—</span>
-                          )}
-                        </td>
+        <section className="users-container">
+          {loading ? <div className="users-skeletons" aria-label="Loading users">{Array.from({ length: 4 }, (_, index) => <div className="users-skeleton-row" key={index} />)}</div> :
+            error ? <div className="users-empty-state" role="alert"><p>Could not load users.</p><p>{error}</p><button type="button" className="secondary-button" onClick={loadUsers}>Try again</button></div> :
+            users.length === 0 ? <div className="users-empty-state"><p>No users yet.</p><button type="button" className="primary-button" onClick={openCreate}>+ Create Account</button></div> :
+            filtered.length === 0 ? <div className="users-empty-state"><p>No users match your filters.</p><button type="button" className="secondary-button" onClick={clearFilters}>Clear filters</button></div> : (
+              <>
+                <div className="users-table-wrap">
+                  <table className="users-table">
+                    <thead><tr>{sortHeader("name", "User")}{sortHeader("role", "Role")}<th scope="col">ID</th>{sortHeader("status", "Status")}{sortHeader("created", "Created")}<th scope="col" className="users-actions-column">Actions</th></tr></thead>
+                    <tbody>{visible.map((user) => {
+                      const name = user.display_name || "Unnamed user";
+                      const isOwn = user.uid === auth.currentUser?.uid;
+                      const profileIncomplete = isProfileIncomplete(user.profile_status);
+                      const id = user.role === "student" ? user.student_id : user.role === "teacher" ? user.employee_id : null;
+                      const deactivateBlocked = isOwn ? "You can't deactivate your own account." : user.role === "admin" && !user.disabled && users.filter((item) => item.role === "admin" && !item.disabled).length <= 1 ? "At least one active admin is required." : "";
+                      const roleChangeBlocked = isOwn ? "You can't change your own role." : user.role === "admin" && users.filter((item) => item.role === "admin" && !item.disabled).length <= 1 ? "At least one active admin is required." : "";
+                      return <tr key={user.uid} className={`${user.disabled ? "inactive" : ""}${highlightUid === user.uid ? " highlight" : ""}`}>
+                        <td className="users-user-cell"><strong className={user.display_name ? "" : "muted-italic"} title={name}>{name}</strong>{isOwn && <span className="users-you-badge">You</span>}<span className="users-email" title={user.email || ""}>{user.email || "Not set"}</span></td>
+                        <td><span className={`users-role users-role-${user.role || "unknown"}`}>{roleLabel(user.role)}</span></td>
+                        <td className="users-id" title={id || "Not set"}>{id || <span className="muted-text">Not set</span>}</td>
+                        <td><span className={`users-status ${user.disabled ? "inactive" : "active"}`}><i />{user.disabled ? "Inactive" : "Active"}</span>{profileIncomplete && <span className="users-profile-badge">Profile incomplete</span>}</td>
+                        <td>{formatDate(user.created_at)}</td>
                         <td className="users-actions">
-                          {editable ? (
-                            <>
-                              <button
-                                type="button"
-                                className="users-action-button"
-                                onClick={() => openEditUserDialog(user)}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                className={`users-action-button ${
-                                  user.disabled ? "" : "destructive"
-                                }`}
-                                onClick={() => setStatusUser(user)}
-                              >
-                                {user.disabled ? "Enable" : "Disable"}
-                              </button>
-                            </>
-                          ) : (
-                            <span aria-label="No actions">—</span>
-                          )}
+                          <button type="button" className="users-edit-button" aria-label={`Edit ${name === "Unnamed user" ? user.email || "user" : name}`} onClick={(event) => openEdit(user, event)}>Edit</button>
+                          <div className="users-overflow" ref={openMenuUid === user.uid ? menuRef : null}>
+                            <button type="button" className="users-overflow-toggle" ref={openMenuUid === user.uid ? menuToggleRef : null} aria-label={`More actions for ${name === "Unnamed user" ? user.email || "user" : name}`} aria-haspopup="menu" aria-expanded={openMenuUid === user.uid} onClick={(event) => { event.stopPropagation(); setOpenMenuUid(openMenuUid === user.uid ? "" : user.uid); }}>⋯</button>
+                            {openMenuUid === user.uid && <div className="users-overflow-menu" role="menu" aria-label={`Actions for ${name}`}>
+                              <button type="button" role="menuitem" onClick={() => sendReset(user)} disabled={!user.email} title={!user.email ? "This account has no registered email." : undefined}>Send password reset email</button>
+                              {profileIncomplete && <button type="button" role="menuitem" onClick={(event) => { setOpenMenuUid(""); openEdit(user, event); }}>Complete profile</button>}
+                              <button type="button" role="menuitem" className={user.disabled ? "" : "destructive"} disabled={Boolean(deactivateBlocked)} title={deactivateBlocked || undefined} onClick={() => { setOpenMenuUid(""); setStatusUser(user); }}>{user.disabled ? "Activate account" : "Deactivate account"}</button>
+                            </div>}
+                          </div>
                         </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-          {!usersLoading && !usersError && filteredUsers.length > 0 && (
-            <div className="users-pagination">
-              <span>
-                Showing {firstVisibleUser}–{lastVisibleUser} of{" "}
-                {filteredUsers.length}
-              </span>
-              <nav aria-label="User list pages">
-                <button
-                  type="button"
-                  className="users-page-button"
-                  onClick={() =>
-                    setCurrentPage((page) => Math.max(1, page - 1))
-                  }
-                  disabled={currentPage === 1}
-                >
-                  Previous
-                </button>
-                {pageNumbers.map((page, index) => (
-                  <React.Fragment key={page}>
-                    {index > 0 && page - pageNumbers[index - 1] > 1 && (
-                      <span className="users-page-ellipsis" aria-hidden="true">
-                        …
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className={`users-page-button${
-                        currentPage === page ? " active" : ""
-                      }`}
-                      aria-current={currentPage === page ? "page" : undefined}
-                      onClick={() => setCurrentPage(page)}
-                    >
-                      {page}
-                    </button>
-                  </React.Fragment>
-                ))}
-                <button
-                  type="button"
-                  className="users-page-button"
-                  onClick={() =>
-                    setCurrentPage((page) => Math.min(pageCount, page + 1))
-                  }
-                  disabled={currentPage === pageCount}
-                >
-                  Next
-                </button>
-              </nav>
-            </div>
-          )}
+                      </tr>;
+                    })}</tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          {!loading && !error && filtered.length > 0 && <div className="users-list-footer">
+            <span>{filtered.length === 1 ? "1 user" : pageCount <= 1 ? `${filtered.length} users` : `Showing ${(page - 1) * USERS_PER_PAGE + 1}-${Math.min(page * USERS_PER_PAGE, filtered.length)} of ${filtered.length} users`}</span>
+            {pageCount > 1 && <nav aria-label="User list pages"><button type="button" className="users-page-button" disabled={page === 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>Previous</button>{getPageNumbers(page, pageCount).map((number, index, numbers) => <React.Fragment key={number}>{index > 0 && number - numbers[index - 1] > 1 && <span aria-hidden="true">…</span>}<button type="button" className={`users-page-button${page === number ? " active" : ""}`} aria-current={page === number ? "page" : undefined} onClick={() => setPage(number)}>{number}</button></React.Fragment>)}<button type="button" className="users-page-button" disabled={page === pageCount} onClick={() => setPage((value) => Math.min(pageCount, value + 1))}>Next</button></nav>}
+          </div>}
         </section>
       </div>
 
-      <div
-        className={`modal-overlay${resetUser ? " active" : ""}`}
-        aria-hidden={!resetUser}
-        onClick={(event) => {
-          if (
-            event.target === event.currentTarget &&
-            !resettingUserUid
-          ) {
-            setResetUser(null);
-          }
-        }}
-      >
-        {resetUser && (
-          <section
-            className="modal users-confirm-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="password-reset-title"
-          >
-            <div className="modal-header">
-              <div>
-                <h3 id="password-reset-title">Send Password Reset Email?</h3>
-                <p>
-                  Send a password reset email to{" "}
-                  {resetUser.display_name || resetUser.email}?
-                </p>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                aria-label="Close"
-                disabled={Boolean(resettingUserUid)}
-                onClick={() => setResetUser(null)}
-              >
-                &times;
-              </button>
-            </div>
-            <div className="users-confirm-content">
-              <p>
-                Firebase will send the reset instructions to the account’s
-                registered email address.
-              </p>
-              <div className="modal-actions">
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={Boolean(resettingUserUid)}
-                  onClick={() => setResetUser(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="primary-button"
-                  disabled={Boolean(resettingUserUid)}
-                  onClick={confirmPasswordReset}
-                >
-                  {resettingUserUid ? "Sending..." : "Send Reset Email"}
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
-      </div>
+      <UserAccountDialog isOpen={isModalOpen} editingUser={editingUser} form={form} createError={formError} isSubmitting={isSubmitting} grades={userGrades} editingRoleLabel={roleLabel(editingUser?.role)} onClose={closeDialog} onFormChange={(event) => setForm((current) => ({ ...current, [event.target.name]: event.target.value }))} onCreate={submitAccount} onEdit={submitAccount} />
 
-      <div
-        className={`modal-overlay${statusUser ? " active" : ""}`}
-        aria-hidden={!statusUser}
-        onClick={(event) => {
-          if (event.target === event.currentTarget && !isUpdatingUser) {
-            setStatusUser(null);
-          }
-        }}
-      >
-        {statusUser && (
-          <section
-            className="modal users-confirm-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="user-status-title"
-          >
-            <div className="modal-header">
-              <div>
-                <h3 id="user-status-title">
-                  {statusUser.disabled ? "Enable User?" : "Disable User?"}
-                </h3>
-                <p>
-                  {statusUser.disabled
-                    ? `Enable ${statusUser.display_name || "this user"} again?`
-                    : `Are you sure you want to disable ${
-                        statusUser.display_name || "this user"
-                      }?`}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                aria-label="Close"
-                disabled={isUpdatingUser}
-                onClick={() => setStatusUser(null)}
-              >
-                &times;
-              </button>
-            </div>
-            <div className="users-confirm-content">
-              {!statusUser.disabled && (
-                <p>
-                  The user will no longer be able to access AMA LMS.
-                </p>
-              )}
-              <div className="modal-actions">
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={isUpdatingUser}
-                  onClick={() => setStatusUser(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className={
-                    statusUser.disabled
-                      ? "primary-button"
-                      : "users-confirm-disable"
-                  }
-                  disabled={isUpdatingUser}
-                  onClick={confirmUserStatusChange}
-                >
-                  {isUpdatingUser
-                    ? "Updating..."
-                    : statusUser.disabled
-                      ? "Enable User"
-                      : "Disable User"}
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
-      </div>
+      {statusUser && <div className="modal-overlay active" onClick={(event) => { if (event.target === event.currentTarget && !isUpdating) setStatusUser(null); }}>
+        <section className="modal users-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="status-title">
+          <div className="modal-header"><div><h3 id="status-title">{statusUser.disabled ? "Activate" : "Deactivate"} {statusUser.display_name || statusUser.email || "this user"}?</h3></div><button type="button" className="modal-close" aria-label="Close" onClick={() => setStatusUser(null)}>×</button></div>
+          <div className="users-confirm-content"><p>{statusUser.disabled ? "The account will be able to sign in again." : "The user can no longer sign in. Records are not deleted, and the account can be reactivated."}</p>{statusUser.role === "teacher" && <p>Advisory classes and teaching assignments remain unchanged.</p>}{statusUser.role === "student" && statusUser.grade_level && <p>Current class: {statusUser.grade_level}{statusUser.section ? ` - ${statusUser.section}` : ""}.</p>}<div className="modal-actions"><button type="button" className="secondary-button" autoFocus disabled={isUpdating} onClick={() => setStatusUser(null)}>Cancel</button><button type="button" className={statusUser.disabled ? "primary-button" : "users-confirm-disable"} disabled={isUpdating} onClick={confirmStatus}>{isUpdating ? "Updating..." : statusUser.disabled ? "Activate" : "Deactivate"}</button></div></div>
+        </section>
+      </div>}
 
-      <UsersCsvPreview
-        preview={csvPreview}
-        onClose={() => setCsvPreview(null)}
-      />
-
-      {usersMessage && (
-        <p
-          id="users-message"
-          className={`form-message ${usersMessage.type}`}
-          role="status"
-          aria-live="polite"
-        >
-          {usersMessage.text}
-        </p>
-      )}
+      <UsersCsvPreview preview={csvPreview} onClose={() => setCsvPreview(null)} users={users} />
+      {message && <div className={`users-toast ${message.type}`} role="status" aria-live="polite">{message.text}<button type="button" aria-label="Dismiss notification" onClick={() => setMessage(null)}>×</button></div>}
     </PortalLayout>
   );
 }
-
-export default UsersPage;

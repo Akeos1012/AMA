@@ -1,6 +1,5 @@
 import React from "react";
 import SectionPage from "../../components/SectionPage.jsx";
-import AdminNavigation from "../../components/navigation/AdminNavigation.jsx";
 
 const sectionByPath = {
   "/admin/classes": "Classes",
@@ -16,7 +15,6 @@ export default function AdminSection() {
     <SectionPage
       role="admin"
       title={title}
-      navigation={<AdminNavigation activePath={activePath} />}
     />
   );
 }

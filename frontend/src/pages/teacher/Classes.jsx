@@ -6,7 +6,6 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import TeacherNavigation from "../../components/navigation/TeacherNavigation.jsx";
 import TeacherClassGroup from "./classes/TeacherClassGroup.jsx";
 import "./Classes.css";
 
@@ -170,7 +169,6 @@ export default function TeacherClasses() {
           ? "Loading your class assignments..."
           : `Welcome back, ${teacherName}`
       }
-      navigation={<TeacherNavigation activePath="/teacher/classes" />}
     >
       <section className="dashboard-cards">
         <div className="dashboard-card">
