@@ -10,7 +10,17 @@ from app.models.student_quiz import (
     StudentQuizSubmissionRequest,
     StudentQuizSubmissionResponse,
 )
+from app.models.quiz_results import (
+    QuizEssayGradeRequest,
+    QuizResultsResponse,
+    QuizStudentResultDetail,
+)
 from app.services.lesson_access_service import validate_active_account
+from app.services.quiz_results_service import (
+    get_student_quiz_result,
+    grade_student_quiz_essays,
+    list_quiz_results,
+)
 from app.services.student_quiz_service import (
     get_student_quiz,
     list_student_quizzes,
@@ -60,3 +70,50 @@ def submit_quiz_answers(
     database = get_database()
     validate_active_account(database, student_uid, "student")
     return submit_student_quiz(database, quiz_id, student_uid, body)
+
+
+@router.get(
+    "/quizzes/{quiz_id}/results",
+    response_model=QuizResultsResponse,
+)
+def read_quiz_results(
+    quiz_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+) -> QuizResultsResponse:
+    teacher_uid = require_role(decoded_token, "teacher")
+    database = get_database()
+    validate_active_account(database, teacher_uid, "teacher")
+    return list_quiz_results(database, quiz_id, teacher_uid)
+
+
+@router.get(
+    "/quizzes/{quiz_id}/results/{student_uid}",
+    response_model=QuizStudentResultDetail,
+)
+def read_student_quiz_result(
+    quiz_id: str,
+    student_uid: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+) -> QuizStudentResultDetail:
+    teacher_uid = require_role(decoded_token, "teacher")
+    database = get_database()
+    validate_active_account(database, teacher_uid, "teacher")
+    return get_student_quiz_result(database, quiz_id, student_uid, teacher_uid)
+
+
+@router.put(
+    "/quizzes/{quiz_id}/results/{student_uid}/grade",
+    response_model=QuizStudentResultDetail,
+)
+def grade_student_quiz_result(
+    quiz_id: str,
+    student_uid: str,
+    body: QuizEssayGradeRequest,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+) -> QuizStudentResultDetail:
+    teacher_uid = require_role(decoded_token, "teacher")
+    database = get_database()
+    validate_active_account(database, teacher_uid, "teacher")
+    return grade_student_quiz_essays(
+        database, quiz_id, student_uid, teacher_uid, body
+    )

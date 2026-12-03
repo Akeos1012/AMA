@@ -1,6 +1,5 @@
 import React from "react";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import TeacherNavigation from "../../components/navigation/TeacherNavigation.jsx";
 
 const cards = [
   ["Classes", "0", "Active classes"],
@@ -15,7 +14,6 @@ export default function TeacherDashboard() {
       role="teacher"
       title="Teacher Dashboard"
       description="Welcome back, Teacher"
-      navigation={<TeacherNavigation activePath="/teacher/dashboard" />}
     >
       <section className="dashboard-cards">
         {cards.map(([title, value, description]) => (

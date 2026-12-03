@@ -129,6 +129,18 @@ function configureRequests({
     },
   ],
   published = [],
+  resultsSummary = response(200, {
+    quiz_id: "quiz-1",
+    title: "Cell Energy Review",
+    target_grade: "Grade 1",
+    target_section: "A",
+    total_students_assigned: 1,
+    students_submitted: 1,
+    completion_percentage: 100,
+    students: [],
+  }),
+  studentResult = response(404, { detail: "Not found" }),
+  gradedResult = response(404, { detail: "Not found" }),
   publish = response(200, { ...draft, status: "published" }),
   remove = response(204, null),
 } = {}) {
@@ -142,6 +154,21 @@ function configureRequests({
     }
     if (endpoint === "/api/quizzes/published") {
       return Promise.resolve(response(200, published));
+    }
+    if (options.method === "PUT" && endpoint.endsWith("/grade")) {
+      return Promise.resolve(
+        typeof gradedResult === "function" ? gradedResult() : gradedResult,
+      );
+    }
+    if (endpoint.includes("/results/")) {
+      return Promise.resolve(
+        typeof studentResult === "function" ? studentResult() : studentResult,
+      );
+    }
+    if (endpoint.endsWith("/results")) {
+      return Promise.resolve(
+        typeof resultsSummary === "function" ? resultsSummary() : resultsSummary,
+      );
     }
     if (endpoint === "/api/quizzes" && !options.method) {
       const currentDrafts =
@@ -458,6 +485,135 @@ describe("teacher quiz review", () => {
     expect(await screen.findByRole("heading", { name: "Scheduled ATP Quiz", level: 4 })).toBeTruthy();
     expect(screen.getByText("Target: Grade 1 — A")).toBeTruthy();
     expect(screen.getByText("Status: scheduled")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "View Results" })).toBeTruthy();
+  });
+
+  it("opens quiz results, displays student answers, and saves manual essay grading", async () => {
+    const publishedQuiz = {
+      ...draft,
+      status: "published",
+      published_title: "Published ATP Quiz",
+      published_grade_level: "Grade 1",
+      published_section: "A",
+      availability_status: "closed",
+    };
+    const resultsSummary = {
+      quiz_id: publishedQuiz.id,
+      title: publishedQuiz.published_title,
+      target_grade: "Grade 1",
+      target_section: "A",
+      total_students_assigned: 2,
+      students_submitted: 1,
+      completion_percentage: 50,
+      students: [
+        {
+          student_uid: "student-1",
+          name: "Student One",
+          submitted: true,
+          score: {
+            earned_points: 1,
+            possible_points: 2,
+            percentage: 50,
+            is_final: false,
+            pending_essay_count: 1,
+          },
+        },
+        {
+          student_uid: "student-2",
+          name: "Student Two",
+          submitted: false,
+          score: null,
+        },
+      ],
+    };
+    const pendingDetail = {
+      quiz_id: publishedQuiz.id,
+      title: publishedQuiz.published_title,
+      student: resultsSummary.students[0],
+      questions: [
+        {
+          question_id: 0,
+          question_type: "multiple_choice",
+          prompt: "What molecule stores energy?",
+          student_answer: "ATP",
+          correct_answer: "ATP",
+          correctness: "correct",
+          earned_points: 1,
+          possible_points: 1,
+          rubric: [],
+        },
+        {
+          question_id: 1,
+          question_type: "essay",
+          prompt: "Explain the role of ATP.",
+          student_answer: "ATP stores usable energy.",
+          correct_answer: "ATP stores usable energy for cell processes.",
+          correctness: "pending",
+          earned_points: 0,
+          possible_points: 1,
+          rubric: [{ criterion: "Describe energy storage.", met: null }],
+        },
+      ],
+    };
+    const gradedDetail = {
+      ...pendingDetail,
+      student: {
+        ...resultsSummary.students[0],
+        score: {
+          earned_points: 2,
+          possible_points: 2,
+          percentage: 100,
+          is_final: true,
+          pending_essay_count: 0,
+        },
+      },
+      questions: pendingDetail.questions.map((question) =>
+        question.question_type === "essay"
+          ? {
+              ...question,
+              correctness: "correct",
+              earned_points: 1,
+              rubric: [{ criterion: "Describe energy storage.", met: true }],
+            }
+          : question,
+      ),
+    };
+    configureRequests({
+      published: [publishedQuiz],
+      resultsSummary: response(200, resultsSummary),
+      studentResult: response(200, pendingDetail),
+      gradedResult: response(200, gradedDetail),
+    });
+    const user = userEvent.setup();
+    await openTeacherPage();
+    await user.click(await screen.findByRole("button", { name: "View Results" }));
+
+    expect(await screen.findByText("Total students assigned:")).toBeTruthy();
+    expect(screen.getByText("Student Two")).toBeTruthy();
+    expect(screen.getByText(/provisional/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "View answers" }));
+    expect(await screen.findAllByText("Student answer:")).toHaveLength(2);
+    expect(screen.getByText(/Awaiting essay grading/)).toBeTruthy();
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Question 2: Describe energy storage.",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save essay grading" }));
+    expect(await screen.findByText("Essay grading saved.")).toBeTruthy();
+    expect(screen.getByText(/100%/)).toBeTruthy();
+
+    const gradeCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[2]?.method === "PUT",
+    );
+    expect(gradeCall[0]).toBe(mocks.user);
+    expect(gradeCall[1]).toBe(`/api/quizzes/${publishedQuiz.id}/results/student-1/grade`);
+    expect(JSON.parse(gradeCall[2].body)).toEqual({
+      essay_grades: [{ question_id: 1, rubric_scores: [true] }],
+    });
+
+    await user.click(screen.getByRole("button", { name: "Back to Published Quizzes" }));
+    expect(await screen.findByRole("heading", { name: "Published ATP Quiz", level: 4 })).toBeTruthy();
   });
 
   it("shows a publishing API error without removing the saved draft", async () => {

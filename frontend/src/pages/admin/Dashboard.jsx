@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   auth,
   getIdTokenResult,
@@ -6,7 +6,6 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import AdminNavigation from "../../components/navigation/AdminNavigation.jsx";
 import "./Dashboard.css";
 
 const USERS_ENDPOINT = "/api/admin/users";
@@ -61,8 +60,12 @@ export default function AdminDashboard() {
   const [subjects, setSubjects] = useState(null);
   const [subjectsLoading, setSubjectsLoading] = useState(true);
   const [subjectsError, setSubjectsError] = useState("");
+  const usersLoadId = useRef(0);
+  const subjectsLoadId = useRef(0);
+  const classesLoadId = useRef(0);
 
   const loadUsers = useCallback(async (user) => {
+    const requestId = ++usersLoadId.current;
     setUsersLoading(true);
     setUsersError("");
     try {
@@ -72,16 +75,19 @@ export default function AdminDashboard() {
       if (!Array.isArray(data)) {
         throw new Error("The users endpoint returned unexpected data.");
       }
-      setUsers(data);
+      if (requestId === usersLoadId.current) setUsers(data);
     } catch (error) {
       console.error("Could not load dashboard users:", error);
-      setUsersError("Unable to load user statistics.");
+      if (requestId === usersLoadId.current) {
+        setUsersError(`Unable to load user statistics. ${error.message}`);
+      }
     } finally {
-      setUsersLoading(false);
+      if (requestId === usersLoadId.current) setUsersLoading(false);
     }
   }, []);
 
   const loadSubjects = useCallback(async (user) => {
+    const requestId = ++subjectsLoadId.current;
     setSubjectsLoading(true);
     setSubjectsError("");
     try {
@@ -91,16 +97,19 @@ export default function AdminDashboard() {
       if (!Array.isArray(data)) {
         throw new Error("The subjects endpoint returned unexpected data.");
       }
-      setSubjects(data);
+      if (requestId === subjectsLoadId.current) setSubjects(data);
     } catch (error) {
       console.error("Could not load dashboard subjects:", error);
-      setSubjectsError("Unable to load subject statistics.");
+      if (requestId === subjectsLoadId.current) {
+        setSubjectsError(`Unable to load subject statistics. ${error.message}`);
+      }
     } finally {
-      setSubjectsLoading(false);
+      if (requestId === subjectsLoadId.current) setSubjectsLoading(false);
     }
   }, []);
 
   const loadClasses = useCallback(async (user) => {
+    const requestId = ++classesLoadId.current;
     setClassesError("");
     try {
       const data = await parseResponse(
@@ -109,13 +118,14 @@ export default function AdminDashboard() {
       if (!Array.isArray(data)) {
         throw new Error("The classes endpoint returned unexpected data.");
       }
-      setClasses(data);
+      if (requestId === classesLoadId.current) setClasses(data);
     } catch (error) {
       console.error("Could not load dashboard classes:", error);
-      setClasses(null);
-      setClassesError("Unable to load class information.");
+      if (requestId === classesLoadId.current) {
+        setClassesError(`Unable to load class information. ${error.message}`);
+      }
     } finally {
-      setClassesLoading(false);
+      if (requestId === classesLoadId.current) setClassesLoading(false);
     }
   }, []);
 
@@ -248,7 +258,6 @@ export default function AdminDashboard() {
       pageClassName="page-admin-dashboard"
       title={`Welcome back, ${adminName}`}
       description="Here's an overview of your AMA LMS."
-      navigation={<AdminNavigation activePath="/admin/dashboard" />}
     >
       <div className="admin-dashboard">
         {isDashboardLoading && (

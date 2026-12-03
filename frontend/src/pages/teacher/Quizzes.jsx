@@ -6,8 +6,8 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import TeacherNavigation from "../../components/navigation/TeacherNavigation.jsx";
 import DraftReview from "./quizzes/QuizDraftReview.jsx";
+import QuizResults from "./quizzes/QuizResults.jsx";
 import "./Quizzes.css";
 
 const QUESTION_TYPES = [
@@ -128,6 +128,7 @@ export default function TeacherQuizzes() {
   const [publishedQuizzes, setPublishedQuizzes] = useState([]);
   const [publishedQuizzesLoading, setPublishedQuizzesLoading] = useState(false);
   const [publishedQuizzesError, setPublishedQuizzesError] = useState("");
+  const [selectedPublishedQuiz, setSelectedPublishedQuiz] = useState(null);
   const [publishDraft, setPublishDraft] = useState(null);
   const [publishForm, setPublishForm] = useState({
     title: "",
@@ -540,13 +541,29 @@ export default function TeacherQuizzes() {
     ),
   ].sort();
 
+  if (selectedPublishedQuiz) {
+    return (
+      <PortalLayout
+        role="teacher"
+        pageClassName="page-teacher-quizzes"
+        title="Quizzes"
+        description="Generate and review lesson-based quiz drafts."
+      >
+        <QuizResults
+          quiz={selectedPublishedQuiz}
+          user={user}
+          onBack={() => setSelectedPublishedQuiz(null)}
+        />
+      </PortalLayout>
+    );
+  }
+
   return (
     <PortalLayout
       role="teacher"
       pageClassName="page-teacher-quizzes"
       title="Quizzes"
       description="Generate and review lesson-based quiz drafts."
-      navigation={<TeacherNavigation activePath="/teacher/quizzes" />}
     >
       <section className="quiz-generator-panel" aria-labelledby="quiz-generator-title">
         <div className="quiz-panel-heading">
@@ -801,6 +818,13 @@ export default function TeacherQuizzes() {
                 <span className="quiz-draft-status">
                   {publishedQuiz.availability_status || "Closed"}
                 </span>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setSelectedPublishedQuiz(publishedQuiz)}
+                >
+                  View Results
+                </button>
               </li>
             ))}
           </ul>

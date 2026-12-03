@@ -17,6 +17,12 @@ NonEmptyText = Annotated[
 ]
 
 QuestionType = Literal["multiple_choice", "true_false", "identification", "essay"]
+QUESTION_TYPES: tuple[QuestionType, ...] = (
+    "multiple_choice",
+    "true_false",
+    "identification",
+    "essay",
+)
 QuizDraftStatus = Literal["draft", "published"]
 QuizAvailabilityStatus = Literal["scheduled", "open", "closed"]
 
@@ -342,7 +348,7 @@ _EVIDENCE_SCHEMA: dict = {
     "required": ["evidence_id"],
 }
 
-_QUESTION_TYPE_ENUM = ["multiple_choice", "true_false", "identification", "essay"]
+_QUESTION_TYPE_ENUM = list(QUESTION_TYPES)
 
 _MC_QUESTION_SCHEMA: dict = {
     "type": "object",
@@ -412,36 +418,48 @@ _ESSAY_QUESTION_SCHEMA: dict = {
 }
 
 
-def build_quiz_response_schema() -> dict:
+def build_quiz_response_schema(
+    question_counts: dict[QuestionType, int],
+) -> dict:
     """
     Returns a JSON schema dict suitable for Ollama's ``format`` parameter.
 
     The schema describes the quiz response envelope (``title``, ``topic``,
-    ``questions``) and uses ``anyOf`` to express the discriminated union of
-    question types. Every question object **requires** an explicit ``type``
-    field restricted to the four valid enum values and an ``evidence_id``
-    selected from the lesson passages shown in the prompt.
+    ``questions``) and gives each question type its own array with an exact
+    requested length. Every question object requires an explicit ``type``
+    field restricted to its array's type and an ``evidence_id`` selected from
+    the lesson passages shown in the prompt.
 
     Ollama does not support JSON Schema ``$ref``/``$defs``, so all types are
     inlined. Optional question fields (``accepted_alternatives`` and
     ``sample_solution``) are intentionally left non-required so valid outputs
     are not rejected.
     """
+    question_schemas = {
+        "multiple_choice": _MC_QUESTION_SCHEMA,
+        "true_false": _TF_QUESTION_SCHEMA,
+        "identification": _IDENT_QUESTION_SCHEMA,
+        "essay": _ESSAY_QUESTION_SCHEMA,
+    }
+
     return {
         "type": "object",
         "properties": {
             "title": {"type": "string"},
             "topic": {"type": "string"},
             "questions": {
-                "type": "array",
-                "items": {
-                    "anyOf": [
-                        _MC_QUESTION_SCHEMA,
-                        _TF_QUESTION_SCHEMA,
-                        _IDENT_QUESTION_SCHEMA,
-                        _ESSAY_QUESTION_SCHEMA,
-                    ],
+                "type": "object",
+                "properties": {
+                    question_type: {
+                        "type": "array",
+                        "items": question_schemas[question_type],
+                        "minItems": question_counts.get(question_type, 0),
+                        "maxItems": question_counts.get(question_type, 0),
+                    }
+                    for question_type in QUESTION_TYPES
                 },
+                "required": list(QUESTION_TYPES),
+                "additionalProperties": False,
             },
         },
         "required": ["title", "topic", "questions"],

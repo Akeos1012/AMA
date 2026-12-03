@@ -1,6 +1,6 @@
 import importlib
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -8,6 +8,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from app.api import admin_classes
+from scripts.migrate_class_metadata import migrate_class_metadata
+from app.services.class_constraints import (
+    ADVISER_KEY_COLLECTION,
+    CLASS_KEY_COLLECTION,
+    adviser_key_id,
+    class_key_id,
+)
+from app.services.school_year import current_school_year
 
 class_models = importlib.import_module("app.models.class")
 
@@ -51,6 +59,9 @@ class FakeDocumentReference:
             self.collection.database.resolve_values(changes)
         )
 
+    def delete(self):
+        self.collection.documents.pop(self.id, None)
+
 
 class FakeQuery:
     def __init__(self, collection, field, expected):
@@ -90,6 +101,23 @@ class FakeCollection:
         return FakeQuery(self, field, expected)
 
 
+class FakeBatch:
+    def __init__(self):
+        self.operations = []
+
+    def set(self, document_reference, data, merge=False):
+        self.operations.append((document_reference, data, merge))
+
+    def commit(self):
+        for document_reference, data, merge in self.operations:
+            collection = document_reference.collection
+            current = collection.documents.get(document_reference.id, {})
+            value = current | data if merge else data
+            collection.documents[document_reference.id] = (
+                collection.database.resolve_values(value)
+            )
+
+
 class FakeDatabase:
     def __init__(self):
         self.documents = {}
@@ -100,6 +128,10 @@ class FakeDatabase:
 
     def transaction(self):
         return FakeTransaction()
+
+    @staticmethod
+    def batch():
+        return FakeBatch()
 
     @staticmethod
     def resolve_values(values):
@@ -118,6 +150,9 @@ class FakeTransaction:
 
     def update(self, document_reference, changes):
         document_reference.update(changes)
+
+    def delete(self, document_reference):
+        document_reference.delete()
 
 
 class AdminClassApiTests(unittest.TestCase):
@@ -365,6 +400,136 @@ class AdminClassApiTests(unittest.TestCase):
         self.assertEqual(response.status, "active")
         self.assertEqual(response.created_at, NOW)
         self.assertEqual(response.updated_at, NOW)
+
+    def test_create_class_claims_unique_section_and_active_adviser(self):
+        first_request = class_models.ClassCreateRequest.model_validate(
+            {
+                "name": "Grade 1 - A",
+                "grade_level": "Grade 1",
+                "section": "A",
+                "school_year": "2026-2027",
+                "lead_teacher_uid": "teacher-1",
+            }
+        )
+        first = admin_classes.create_class(first_request)
+
+        class_claim = self.database.collection(CLASS_KEY_COLLECTION).documents[
+            class_key_id("Grade 1", "A", "2026-2027")
+        ]
+        adviser_claim = self.database.collection(ADVISER_KEY_COLLECTION).documents[
+            adviser_key_id("2026-2027", "teacher-1")
+        ]
+        self.assertEqual(class_claim["class_id"], first.id)
+        self.assertEqual(adviser_claim["class_id"], first.id)
+
+        duplicate_section = class_models.ClassCreateRequest.model_validate(
+            {
+                "name": "Grade 1 - A",
+                "grade_level": "Grade 1",
+                "section": "A",
+                "school_year": "2026-2027",
+                "lead_teacher_uid": "teacher-2",
+            }
+        )
+        with self.assertRaises(HTTPException) as duplicate_error:
+            admin_classes.create_class(duplicate_section)
+        self.assertEqual(duplicate_error.exception.status_code, 409)
+
+        duplicate_adviser = class_models.ClassCreateRequest.model_validate(
+            {
+                "name": "Grade 2 - B",
+                "grade_level": "Grade 2",
+                "section": "B",
+                "school_year": "2026-2027",
+                "lead_teacher_uid": "teacher-1",
+            }
+        )
+        with self.assertRaises(HTTPException) as adviser_error:
+            admin_classes.create_class(duplicate_adviser)
+        self.assertEqual(adviser_error.exception.status_code, 409)
+        self.assertEqual(len(self.database.collection("classes").documents), 1)
+
+    def test_deactivating_class_releases_adviser_claim(self):
+        created = admin_classes.create_class(
+            class_models.ClassCreateRequest.model_validate(
+                {
+                    "name": "Grade 1 - A",
+                    "grade_level": "Grade 1",
+                    "section": "A",
+                    "school_year": "2026-2027",
+                    "lead_teacher_uid": "teacher-1",
+                }
+            )
+        )
+        admin_classes.update_class(
+            created.id,
+            class_models.ClassUpdateRequest.model_validate({"status": "inactive"}),
+        )
+        self.assertNotIn(
+            adviser_key_id("2026-2027", "teacher-1"),
+            self.database.collection(ADVISER_KEY_COLLECTION).documents,
+        )
+
+        reassigned = admin_classes.create_class(
+            class_models.ClassCreateRequest.model_validate(
+                {
+                    "name": "Grade 2 - B",
+                    "grade_level": "Grade 2",
+                    "section": "B",
+                    "school_year": "2026-2027",
+                    "lead_teacher_uid": "teacher-1",
+                }
+            )
+        )
+        self.assertEqual(reassigned.lead_teacher_uid, "teacher-1")
+
+    def test_capacity_limits_membership_and_cannot_drop_below_enrollment(self):
+        self.accounts["student-4"] = SimpleNamespace(
+            uid="student-4",
+            disabled=False,
+            custom_claims={"role": "student"},
+        )
+        self.database.collection("users").documents["student-4"] = {
+            "uid": "student-4",
+            "role": "student",
+            "status": "active",
+            "grade_level": "Grade 2",
+        }
+        create_response = self.client.post(
+            "/api/admin/classes",
+            headers=self.headers("admin-1"),
+            json={
+                "name": "Grade 2 - B",
+                "grade_level": "Grade 2",
+                "section": "B",
+                "school_year": "2026-2027",
+                "capacity": 2,
+            },
+        )
+        self.assertEqual(create_response.status_code, 201)
+        class_id = create_response.json()["id"]
+
+        for student_uid in ("student-2", "student-3"):
+            membership_response = self.client.post(
+                f"/api/admin/classes/{class_id}/memberships",
+                headers=self.headers("admin-1"),
+                json={"class_id": class_id, "student_uid": student_uid},
+            )
+            self.assertEqual(membership_response.status_code, 200)
+
+        full_response = self.client.post(
+            f"/api/admin/classes/{class_id}/memberships",
+            headers=self.headers("admin-1"),
+            json={"class_id": class_id, "student_uid": "student-4"},
+        )
+        self.assertEqual(full_response.status_code, 409)
+
+        capacity_response = self.client.patch(
+            f"/api/admin/classes/{class_id}",
+            headers=self.headers("admin-1"),
+            json={"capacity": 1},
+        )
+        self.assertEqual(capacity_response.status_code, 422)
 
     def test_create_class_validates_optional_lead_teacher(self):
         request = class_models.ClassCreateRequest.model_validate(
@@ -1410,6 +1575,89 @@ class AdminClassApiTests(unittest.TestCase):
 
         self.assertEqual(first.status, "inactive")
         self.assertEqual(second.status, "inactive")
+
+
+class ClassMetadataMigrationTests(unittest.TestCase):
+    def test_school_year_changes_at_june_boundary(self):
+        self.assertEqual(current_school_year(date(2026, 5, 31)), "2025-2026")
+        self.assertEqual(current_school_year(date(2026, 6, 1)), "2026-2027")
+
+    def test_migration_dry_run_and_repeated_backfill(self):
+        database = FakeDatabase()
+        database.collection("classes").documents["class-1"] = {
+            "name": "Grade 1 - A",
+            "grade_level": "Grade 1",
+            "section": "A",
+            "status": "active",
+            "lead_teacher_uid": "teacher-1",
+        }
+
+        dry_run = migrate_class_metadata(
+            database,
+            school_year="2025-2026",
+            dry_run=True,
+        )
+        self.assertEqual(dry_run["school_years_to_backfill"], 1)
+        self.assertEqual(dry_run["class_keys_to_create"], 1)
+        self.assertEqual(dry_run["adviser_keys_to_create"], 1)
+        self.assertNotIn(
+            "school_year",
+            database.collection("classes").documents["class-1"],
+        )
+        self.assertEqual(
+            database.collection(CLASS_KEY_COLLECTION).documents,
+            {},
+        )
+
+        migrated = migrate_class_metadata(database, school_year="2025-2026")
+        self.assertEqual(migrated["school_years_backfilled"], 1)
+        self.assertEqual(
+            database.collection("classes").documents["class-1"]["school_year"],
+            "2025-2026",
+        )
+        self.assertEqual(
+            database.collection(CLASS_KEY_COLLECTION).documents[
+                class_key_id("Grade 1", "A", "2025-2026")
+            ]["class_id"],
+            "class-1",
+        )
+        self.assertEqual(
+            database.collection(ADVISER_KEY_COLLECTION).documents[
+                adviser_key_id("2025-2026", "teacher-1")
+            ]["class_id"],
+            "class-1",
+        )
+
+        repeated = migrate_class_metadata(database, school_year="2025-2026")
+        self.assertEqual(repeated["school_years_backfilled"], 0)
+        self.assertEqual(repeated["class_keys_created"], 0)
+        self.assertEqual(repeated["adviser_keys_created"], 0)
+
+    def test_migration_rejects_existing_duplicates_before_writes(self):
+        database = FakeDatabase()
+        for class_id in ("class-1", "class-2"):
+            database.collection("classes").documents[class_id] = {
+                "name": "Grade 1 - A",
+                "grade_level": "Grade 1",
+                "section": "A",
+                "status": "active",
+            }
+
+        with self.assertRaisesRegex(ValueError, "Resolve existing class conflicts"):
+            migrate_class_metadata(database, school_year="2025-2026")
+
+        self.assertEqual(
+            database.documents.get(CLASS_KEY_COLLECTION, {}),
+            {},
+        )
+        self.assertNotIn(
+            "school_year",
+            database.collection("classes").documents["class-1"],
+        )
+
+    def test_migration_requires_consecutive_years(self):
+        with self.assertRaisesRegex(ValueError, "consecutive YYYY-YYYY"):
+            migrate_class_metadata(FakeDatabase(), school_year="2025-2027")
 
 
 if __name__ == "__main__":

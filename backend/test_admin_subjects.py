@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -99,6 +100,21 @@ class AdminSubjectEligibilityTests(unittest.TestCase):
                 ["teacher-1"],
             )
         self.assertEqual(wrong_role.exception.status_code, 422)
+
+    def test_subject_response_serializes_created_and_updated_timestamps(self):
+        created_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        updated_at = datetime(2026, 2, 3, tzinfo=timezone.utc)
+
+        result = admin_subjects.subject_response(
+            "subject-1",
+            {
+                "created_at": created_at,
+                "updated_at": updated_at,
+            },
+        )
+
+        self.assertEqual(result["created_at"], created_at.isoformat())
+        self.assertEqual(result["updated_at"], updated_at.isoformat())
 
 
 if __name__ == "__main__":

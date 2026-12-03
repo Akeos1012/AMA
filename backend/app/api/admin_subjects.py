@@ -109,6 +109,9 @@ def ensure_unique_code(database, code: str, excluded_subject_id: str | None = No
 
 
 def subject_response(document_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    def timestamp_value(value: Any) -> str | None:
+        return value.isoformat() if hasattr(value, "isoformat") else None
+
     return {
         "id": document_id,
         "name": data.get("name", ""),
@@ -117,6 +120,8 @@ def subject_response(document_id: str, data: dict[str, Any]) -> dict[str, Any]:
         "grade_levels": data.get("grade_levels", []),
         "status": data.get("status", "active"),
         "teacher_ids": data.get("teacher_ids", []),
+        "created_at": timestamp_value(data.get("created_at")),
+        "updated_at": timestamp_value(data.get("updated_at")),
     }
 
 

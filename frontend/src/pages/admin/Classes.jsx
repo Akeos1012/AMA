@@ -12,7 +12,6 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
-import AdminNavigation from "../../components/navigation/AdminNavigation.jsx";
 import { classGrades } from "./classesMockData.js";
 import { parseClassStudentsCsv } from "./classes/classCsv.js";
 import ClassFormDialog from "./classes/ClassFormDialog.jsx";
@@ -23,13 +22,16 @@ import "./Classes.css";
 const USERS_ENDPOINT = "/api/admin/users";
 const SUBJECTS_ENDPOINT = "/api/admin/subjects";
 const CLASSES_ENDPOINT = "/api/admin/classes";
+const ASSIGNMENTS_ENDPOINT = "/api/admin/teacher-assignments";
 const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
-const SELECTED_CLASS_STORAGE_KEY = "ama-lms-admin-selected-class";
 const CLASSES_PER_PAGE = 10;
+const SCHOOL_YEAR_START_MONTH = 6;
 
 const emptyClassForm = {
   gradeLevel: "",
   section: "",
+  schoolYear: "",
+  capacity: "",
   teacherId: "",
   status: "Active",
 };
@@ -42,13 +44,66 @@ const emptyScheduleForm = {
   teacherId: "",
 };
 
-function loadSelectedClassId() {
-  try {
-    return window.localStorage.getItem(SELECTED_CLASS_STORAGE_KEY) ?? "";
-  } catch (error) {
-    console.error("Could not load the saved class selection:", error);
-    return "";
-  }
+function getCurrentSchoolYear(now = new Date()) {
+  const startYear =
+    now.getFullYear() -
+    (now.getMonth() + 1 < SCHOOL_YEAR_START_MONTH ? 1 : 0);
+  return `${startYear}-${startYear + 1}`;
+}
+
+function readPageState() {
+  const params = new URLSearchParams(window.location.search);
+  const requestedPage = Number.parseInt(params.get("page") ?? "1", 10);
+  const sortBy = ["grade", "section", "schoolYear", "students", "status"].includes(
+    params.get("sort"),
+  )
+    ? params.get("sort")
+    : "grade";
+  return {
+    search: params.get("q") ?? "",
+    schoolYear: params.has("year")
+      ? params.get("year") === "all"
+        ? ""
+        : params.get("year")
+      : getCurrentSchoolYear(),
+    grade: classGrades.includes(params.get("grade")) ? params.get("grade") : "",
+    status: ["Active", "Inactive"].includes(params.get("status"))
+      ? params.get("status")
+      : "",
+    sortBy,
+    sortDirection: params.get("dir") === "desc" ? "desc" : "asc",
+    page: Number.isFinite(requestedPage) && requestedPage > 0 ? requestedPage : 1,
+    selectedClassId: params.get("class") ?? "",
+  };
+}
+
+function classYearStart(schoolYear) {
+  const year = Number.parseInt(String(schoolYear ?? "").slice(0, 4), 10);
+  return Number.isFinite(year) ? year : 0;
+}
+
+function formatClassDate(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(date);
+}
+
+function sortStudentsByLastName(students) {
+  return [...students].sort((first, second) => {
+    const firstNames = first.name.trim().split(/\s+/);
+    const secondNames = second.name.trim().split(/\s+/);
+    const lastNameOrder = firstNames.at(-1).localeCompare(secondNames.at(-1));
+    return (
+      lastNameOrder ||
+      first.name.localeCompare(second.name) ||
+      first.id.localeCompare(second.id)
+    );
+  });
 }
 
 async function requestJson(user, endpoint, options = {}) {
@@ -66,7 +121,7 @@ async function requestJson(user, endpoint, options = {}) {
 
 function toUiClass(record, memberships, accounts) {
   const accountsByUid = new Map(accounts.map((account) => [account.uid, account]));
-  const students = memberships
+  const students = sortStudentsByLastName(memberships
     .filter((membership) => membership.status === "active")
     .map((membership) => {
       const account = accountsByUid.get(membership.student_uid);
@@ -78,13 +133,17 @@ function toUiClass(record, memberships, accounts) {
         email: account?.email || "",
         sex: account?.sex,
       };
-    });
+    }));
 
   return {
     id: record.id,
     name: record.name,
     gradeLevel: record.grade_level,
     section: record.section,
+    schoolYear: record.school_year || getCurrentSchoolYear(),
+    capacity: record.capacity ?? null,
+    createdAt: record.created_at,
+    updatedAt: record.updated_at,
     teacherId: record.lead_teacher_uid || "",
     status: record.status === "active" ? "Active" : "Inactive",
     students,
@@ -100,10 +159,15 @@ function toUiClass(record, memberships, accounts) {
 }
 
 export default function Classes() {
+  const [initialPageState] = useState(readPageState);
   const [classes, setClasses] = useState([]);
+  const [assignments, setAssignments] = useState([]);
+  const [assignmentsLoading, setAssignmentsLoading] = useState(true);
+  const [assignmentsError, setAssignmentsError] = useState("");
   const [classesLoading, setClassesLoading] = useState(true);
   const [classesError, setClassesError] = useState("");
   const [accounts, setAccounts] = useState([]);
+  const accountsRef = useRef([]);
   const [accountsLoading, setAccountsLoading] = useState(true);
   const [accountsError, setAccountsError] = useState("");
   const [teachers, setTeachers] = useState([]);
@@ -112,16 +176,31 @@ export default function Classes() {
   const [subjects, setSubjects] = useState([]);
   const [subjectsLoading, setSubjectsLoading] = useState(true);
   const [subjectsError, setSubjectsError] = useState("");
-  const [searchTerm, setSearchTerm] = useState("");
-  const [gradeFilter, setGradeFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [selectedClassId, setSelectedClassId] = useState(loadSelectedClassId);
-  const [currentPage, setCurrentPage] = useState(1);
+  const [searchInput, setSearchInput] = useState(initialPageState.search);
+  const [searchTerm, setSearchTerm] = useState(initialPageState.search);
+  const [schoolYearFilter, setSchoolYearFilter] = useState(
+    initialPageState.schoolYear,
+  );
+  const [gradeFilter, setGradeFilter] = useState(initialPageState.grade);
+  const [statusFilter, setStatusFilter] = useState(initialPageState.status);
+  const [sortBy, setSortBy] = useState(initialPageState.sortBy);
+  const [sortDirection, setSortDirection] = useState(
+    initialPageState.sortDirection,
+  );
+  const [selectedClassId, setSelectedClassId] = useState(
+    initialPageState.selectedClassId,
+  );
+  const [currentPage, setCurrentPage] = useState(initialPageState.page);
+  const [expandedStudentsClassId, setExpandedStudentsClassId] = useState("");
+  const [openMenuId, setOpenMenuId] = useState("");
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingClassId, setEditingClassId] = useState(null);
   const [form, setForm] = useState(emptyClassForm);
   const [formError, setFormError] = useState("");
+  const [formFieldErrors, setFormFieldErrors] = useState({});
+  const [focusField, setFocusField] = useState("");
   const [pageMessage, setPageMessage] = useState("");
+  const [pageMessageType, setPageMessageType] = useState("success");
   const [pageError, setPageError] = useState("");
   const [studentsClassId, setStudentsClassId] = useState("");
   const [studentSearch, setStudentSearch] = useState("");
@@ -137,49 +216,78 @@ export default function Classes() {
   const [studentMutationUid, setStudentMutationUid] = useState("");
   const [isAssigningStudents, setIsAssigningStudents] = useState(false);
   const assignmentInProgress = useRef(false);
+  const subjectsLoadId = useRef(0);
+  const assignmentsLoadId = useRef(0);
+  const teachersLoadId = useRef(0);
+  const classesLoadId = useRef(0);
   const [isDeactivatingClass, setIsDeactivatingClass] = useState(false);
   const [assignmentSyncClassId, setAssignmentSyncClassId] = useState("");
+  const overflowMenuRef = useRef(null);
+  const overflowToggleRef = useRef(null);
+  const dialogTriggerRef = useRef(null);
+  const confirmationCancelRef = useRef(null);
 
   const loadSubjects = useCallback(async (user) => {
+    const requestId = ++subjectsLoadId.current;
     setSubjectsLoading(true);
     setSubjectsError("");
 
     try {
-      const response = await authenticatedFetch(user, SUBJECTS_ENDPOINT);
-      if (!response.ok) {
-        throw new Error(`Subject request failed (${response.status}).`);
-      }
-      const subjectData = await response.json();
+      const subjectData = await requestJson(user, SUBJECTS_ENDPOINT);
       if (!Array.isArray(subjectData)) {
         throw new Error("The subject response was not a list.");
       }
-      setSubjects(subjectData);
+      if (requestId === subjectsLoadId.current) setSubjects(subjectData);
     } catch (error) {
       console.error("Could not load class subjects:", error);
-      setSubjectsError("Unable to load subjects. Schedule management is unavailable.");
+      if (requestId === subjectsLoadId.current) {
+        setSubjectsError(
+          `Unable to load subjects. Schedule management is unavailable. ${error.message}`,
+        );
+      }
     } finally {
-      setSubjectsLoading(false);
+      if (requestId === subjectsLoadId.current) setSubjectsLoading(false);
+    }
+  }, []);
+
+  const loadAssignments = useCallback(async (user) => {
+    const requestId = ++assignmentsLoadId.current;
+    setAssignmentsLoading(true);
+    setAssignmentsError("");
+    try {
+      const records = await requestJson(user, ASSIGNMENTS_ENDPOINT);
+      if (!Array.isArray(records)) {
+        throw new Error("The teacher assignment response was not a list.");
+      }
+      if (requestId === assignmentsLoadId.current) setAssignments(records);
+    } catch (error) {
+      console.error("Could not load section subject assignments:", error);
+      if (requestId === assignmentsLoadId.current) {
+        setAssignmentsError(
+          `Teacher assignments are not available yet. ${error.message}`,
+        );
+      }
+    } finally {
+      if (requestId === assignmentsLoadId.current) setAssignmentsLoading(false);
     }
   }, []);
 
   const loadTeachers = useCallback(async (user) => {
+    const requestId = ++teachersLoadId.current;
     setAccountsLoading(true);
     setAccountsError("");
     setTeachersLoading(true);
     setTeachersError("");
 
     try {
-      const response = await authenticatedFetch(user, USERS_ENDPOINT);
-      if (!response.ok) {
-        throw new Error(`Teacher account request failed (${response.status}).`);
-      }
-
-      const users = await response.json();
+      const users = await requestJson(user, USERS_ENDPOINT);
       if (!Array.isArray(users)) {
         throw new Error("The teacher account response was not a list.");
       }
 
+      if (requestId !== teachersLoadId.current) return accountsRef.current;
       setAccounts(users);
+      accountsRef.current = users;
       setTeachers(
         users
           .filter((account) => account.role === "teacher")
@@ -195,19 +303,25 @@ export default function Classes() {
       return users;
     } catch (error) {
       console.error("Could not load class teacher accounts:", error);
-      setAccounts([]);
-      setAccountsError("Unable to load student accounts. Please try again.");
-      setTeachersError(
-        "Unable to load teacher accounts. Please try again.",
-      );
-      return [];
+      if (requestId === teachersLoadId.current) {
+        setAccountsError(
+          `Unable to load student accounts. Please try again. ${error.message}`,
+        );
+        setTeachersError(
+          `Unable to load teacher accounts. Please try again. ${error.message}`,
+        );
+      }
+      return accountsRef.current;
     } finally {
-      setAccountsLoading(false);
-      setTeachersLoading(false);
+      if (requestId === teachersLoadId.current) {
+        setAccountsLoading(false);
+        setTeachersLoading(false);
+      }
     }
   }, []);
 
   const loadClasses = useCallback(async (user, accountList) => {
+    const requestId = ++classesLoadId.current;
     setClassesLoading(true);
     setClassesError("");
     try {
@@ -227,19 +341,22 @@ export default function Classes() {
           return toUiClass(record, memberships, accountList);
         }),
       );
+      if (requestId !== classesLoadId.current) return false;
       setClasses(classData);
       return true;
     } catch (error) {
       console.error("Could not load classes:", error);
-      setClassesError(error.message || "Unable to load classes. Please retry.");
-      setClasses([]);
+      if (requestId === classesLoadId.current) {
+        setClassesError(error.message || "Unable to load classes. Please retry.");
+      }
       return false;
     } finally {
-      setClassesLoading(false);
+      if (requestId === classesLoadId.current) setClassesLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    let isActive = true;
     const unsubscribe = onAuthStateChanged(
       auth,
       async (user) => {
@@ -249,6 +366,7 @@ export default function Classes() {
         }
         try {
           const tokenResult = await getIdTokenResult(user, true);
+          if (!isActive) return;
           if (tokenResult.claims.role !== "admin") {
             window.location.replace("/login?notice=unconfigured");
             return;
@@ -256,9 +374,11 @@ export default function Classes() {
           const [userAccounts] = await Promise.all([
             loadTeachers(user),
             loadSubjects(user),
+            loadAssignments(user),
           ]);
-          await loadClasses(user, userAccounts);
+          if (isActive) await loadClasses(user, userAccounts);
         } catch (error) {
+          if (!isActive) return;
           console.error("Admin authentication check failed:", error);
           window.location.replace("/login");
         }
@@ -269,29 +389,86 @@ export default function Classes() {
       },
     );
 
-    return unsubscribe;
-  }, [loadClasses, loadSubjects, loadTeachers]);
+    return () => {
+      isActive = false;
+      unsubscribe();
+    };
+  }, [loadAssignments, loadClasses, loadSubjects, loadTeachers]);
 
+  const currentSchoolYear = getCurrentSchoolYear();
+  const schoolYearOptions = useMemo(
+    () =>
+      [...new Set([currentSchoolYear, ...classes.map((item) => item.schoolYear)])]
+        .filter(Boolean)
+        .sort((first, second) => classYearStart(second) - classYearStart(first)),
+    [classes, currentSchoolYear],
+  );
   const filteredClasses = useMemo(() => {
     const normalizedSearch = searchTerm.trim().toLowerCase();
-
-    return classes.filter((schoolClass) => {
-      const teacherName = getTeacherName(schoolClass.teacherId);
-      const matchesSearch =
-        schoolClass.section.toLowerCase().includes(normalizedSearch) ||
-        teacherName.toLowerCase().includes(normalizedSearch);
+    const filtered = classes.filter((schoolClass) => {
+      const teacherName =
+        teachers.find((teacher) => teacher.uid === schoolClass.teacherId)
+          ?.display_name ?? "";
+      const matchesSearch = [
+        schoolClass.section,
+        teacherName,
+        schoolClass.gradeLevel,
+      ]
+        .join(" ")
+        .toLowerCase()
+        .includes(normalizedSearch);
+      const matchesYear =
+        !schoolYearFilter || schoolClass.schoolYear === schoolYearFilter;
       const matchesGrade =
         !gradeFilter || schoolClass.gradeLevel === gradeFilter;
       const matchesStatus =
         !statusFilter || schoolClass.status === statusFilter;
-
-      return matchesSearch && matchesGrade && matchesStatus;
+      return matchesSearch && matchesYear && matchesGrade && matchesStatus;
     });
-  }, [classes, gradeFilter, searchTerm, statusFilter, teachers, teachersLoading]);
-  const pageCount = Math.max(
-    1,
-    Math.ceil(filteredClasses.length / CLASSES_PER_PAGE),
-  );
+
+    return filtered.sort((first, second) => {
+      let comparison = 0;
+      if (sortBy === "grade") {
+        comparison =
+          Number(first.gradeLevel.match(/\d+/)?.[0] ?? 0) -
+          Number(second.gradeLevel.match(/\d+/)?.[0] ?? 0);
+      } else if (sortBy === "section") {
+        comparison = first.section.localeCompare(second.section, undefined, {
+          sensitivity: "base",
+          numeric: true,
+        });
+      } else if (sortBy === "schoolYear") {
+        comparison =
+          classYearStart(first.schoolYear) - classYearStart(second.schoolYear);
+      } else if (sortBy === "students") {
+        comparison = first.students.length - second.students.length;
+      } else if (sortBy === "status") {
+        comparison = first.status.localeCompare(second.status);
+      }
+      if (comparison && sortDirection === "desc") comparison *= -1;
+      if (!comparison) {
+        comparison =
+          Number(first.gradeLevel.match(/\d+/)?.[0] ?? 0) -
+            Number(second.gradeLevel.match(/\d+/)?.[0] ?? 0) ||
+          first.section.localeCompare(second.section, undefined, {
+            sensitivity: "base",
+            numeric: true,
+          });
+      }
+      return comparison || first.id.localeCompare(second.id);
+    });
+  }, [
+    classes,
+    gradeFilter,
+    searchTerm,
+    schoolYearFilter,
+    sortBy,
+    sortDirection,
+    statusFilter,
+    teachers,
+  ]);
+  const totalPageCount = Math.ceil(filteredClasses.length / CLASSES_PER_PAGE);
+  const pageCount = Math.max(1, totalPageCount);
   const pageStart = (currentPage - 1) * CLASSES_PER_PAGE;
   const visibleClasses = filteredClasses.slice(
     pageStart,
@@ -304,7 +481,8 @@ export default function Classes() {
   );
 
   const selectedClass =
-    classes.find((schoolClass) => schoolClass.id === selectedClassId) ?? null;
+    filteredClasses.find((schoolClass) => schoolClass.id === selectedClassId) ??
+    null;
   const studentsClass =
     classes.find((schoolClass) => schoolClass.id === studentsClassId) ?? null;
   const activeMembershipUids = useMemo(
@@ -346,6 +524,49 @@ export default function Classes() {
       student.name.toLowerCase().includes(normalizedSearch)
     );
   });
+  const selectedAssignments = useMemo(
+    () =>
+      assignments.filter(
+        (assignment) =>
+          assignment.class_id === selectedClass?.id &&
+          assignment.status === "active",
+      ),
+    [assignments, selectedClass?.id],
+  );
+  const selectedSubjects = useMemo(() => {
+    if (!selectedClass) return [];
+    return subjects
+      .filter(
+        (subject) =>
+          subject.status === "active" &&
+          Array.isArray(subject.grade_levels) &&
+          subject.grade_levels.includes(selectedClass.gradeLevel),
+      )
+      .map((subject) => {
+        const teachersForSubject = selectedAssignments
+          .filter((assignment) => assignment.subject_id === subject.id)
+          .map((assignment) => getTeacherName(assignment.teacher_uid))
+          .filter((name) => name && name !== "Unassigned");
+        return {
+          ...subject,
+          assignedTeachers: [...new Set(teachersForSubject)],
+        };
+      })
+      .sort((first, second) =>
+        first.name.localeCompare(second.name, undefined, {
+          sensitivity: "base",
+        }),
+      );
+  }, [selectedClass, selectedAssignments, subjects, teachers, teachersLoading]);
+  const coveredSubjectCount = selectedSubjects.filter(
+    (subject) => subject.assignedTeachers.length,
+  ).length;
+  const hasActiveFilters = Boolean(
+    searchInput.trim() ||
+      schoolYearFilter !== currentSchoolYear ||
+      gradeFilter ||
+      statusFilter,
+  );
 
   function getTeacherName(teacherId) {
     if (!teacherId) return "Unassigned";
@@ -366,46 +587,174 @@ export default function Classes() {
   }, [classes, classesLoading, selectedClassId]);
 
   useEffect(() => {
-    setCurrentPage(1);
-  }, [searchTerm, gradeFilter, statusFilter]);
+    const timeoutId = window.setTimeout(() => setSearchTerm(searchInput), 300);
+    return () => window.clearTimeout(timeoutId);
+  }, [searchInput]);
+
+  const previousFilters = useRef({
+    searchTerm,
+    schoolYearFilter,
+    gradeFilter,
+    statusFilter,
+  });
+  useEffect(() => {
+    const changed =
+      previousFilters.current.searchTerm !== searchTerm ||
+      previousFilters.current.schoolYearFilter !== schoolYearFilter ||
+      previousFilters.current.gradeFilter !== gradeFilter ||
+      previousFilters.current.statusFilter !== statusFilter;
+    if (changed) setCurrentPage(1);
+    previousFilters.current = {
+      searchTerm,
+      schoolYearFilter,
+      gradeFilter,
+      statusFilter,
+    };
+  }, [searchTerm, schoolYearFilter, gradeFilter, statusFilter]);
 
   useEffect(() => {
     if (currentPage > pageCount) setCurrentPage(pageCount);
   }, [currentPage, pageCount]);
 
   useEffect(() => {
-    try {
-      if (selectedClassId) {
-        window.localStorage.setItem(
-          SELECTED_CLASS_STORAGE_KEY,
-          selectedClassId,
-        );
-      } else {
-        window.localStorage.removeItem(SELECTED_CLASS_STORAGE_KEY);
-      }
-    } catch (error) {
-      console.error("Could not save the selected class locally:", error);
+    function restorePageState() {
+      const state = readPageState();
+      previousFilters.current = {
+        searchTerm: state.search,
+        schoolYearFilter: state.schoolYear,
+        gradeFilter: state.grade,
+        statusFilter: state.status,
+      };
+      setSearchInput(state.search);
+      setSearchTerm(state.search);
+      setSchoolYearFilter(state.schoolYear);
+      setGradeFilter(state.grade);
+      setStatusFilter(state.status);
+      setSortBy(state.sortBy);
+      setSortDirection(state.sortDirection);
+      setCurrentPage(state.page);
+      setSelectedClassId(state.selectedClassId);
     }
-  }, [selectedClassId]);
+    window.addEventListener("popstate", restorePageState);
+    return () => window.removeEventListener("popstate", restorePageState);
+  }, []);
 
-  function openCreateDialog() {
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const values = {
+      q: searchInput,
+      year:
+        schoolYearFilter === ""
+          ? "all"
+          : schoolYearFilter === currentSchoolYear
+            ? ""
+            : schoolYearFilter,
+      grade: gradeFilter,
+      status: statusFilter,
+      sort: sortBy === "grade" ? "" : sortBy,
+      dir: sortDirection === "asc" ? "" : sortDirection,
+      page: currentPage === 1 ? "" : String(currentPage),
+      class: selectedClassId,
+    };
+    Object.entries(values).forEach(([key, value]) => {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    });
+    const query = params.toString();
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`,
+    );
+  }, [
+    currentPage,
+    currentSchoolYear,
+    gradeFilter,
+    schoolYearFilter,
+    searchInput,
+    selectedClassId,
+    sortBy,
+    sortDirection,
+    statusFilter,
+  ]);
+
+  useEffect(() => {
+    if (!openMenuId) return undefined;
+    function closeMenuOutside(event) {
+      if (!overflowMenuRef.current?.contains(event.target)) setOpenMenuId("");
+    }
+    function closeMenuOnEscape(event) {
+      if (event.key === "Escape") {
+        overflowToggleRef.current?.focus();
+        setOpenMenuId("");
+      }
+    }
+    document.addEventListener("pointerdown", closeMenuOutside);
+    document.addEventListener("keydown", closeMenuOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeMenuOutside);
+      document.removeEventListener("keydown", closeMenuOnEscape);
+    };
+  }, [openMenuId]);
+
+  useEffect(() => {
+    if (!isModalOpen && !deletingClass) dialogTriggerRef.current?.focus();
+  }, [deletingClass, isModalOpen]);
+
+  useEffect(() => {
+    if (deletingClass) confirmationCancelRef.current?.focus();
+  }, [deletingClass]);
+
+  function clearFilters() {
+    setSearchInput("");
+    setSearchTerm("");
+    setSchoolYearFilter(currentSchoolYear);
+    setGradeFilter("");
+    setStatusFilter("");
+    setCurrentPage(1);
+  }
+
+  function handleSort(column) {
+    if (sortBy !== column) {
+      setSortBy(column);
+      setSortDirection("asc");
+    } else if (sortDirection === "asc") {
+      setSortDirection("desc");
+    } else {
+      setSortBy("grade");
+      setSortDirection("asc");
+    }
+  }
+
+  function openCreateDialog(event) {
+    dialogTriggerRef.current =
+      event?.currentTarget ?? document.activeElement;
     setEditingClassId(null);
-    setForm(emptyClassForm);
+    setForm({ ...emptyClassForm, schoolYear: currentSchoolYear });
     setFormError("");
+    setFormFieldErrors({});
+    setFocusField("");
     setPageMessage("");
     setPageError("");
     setIsModalOpen(true);
   }
 
-  function openEditDialog(schoolClass) {
+  function openEditDialog(schoolClass, event, requestedFocusField = "") {
+    if (event?.currentTarget) dialogTriggerRef.current = event.currentTarget;
+    setSelectedClassId(schoolClass.id);
     setEditingClassId(schoolClass.id);
     setForm({
       gradeLevel: schoolClass.gradeLevel,
       section: schoolClass.section,
+      schoolYear: schoolClass.schoolYear,
+      capacity:
+        schoolClass.capacity === null ? "" : String(schoolClass.capacity),
       teacherId: schoolClass.teacherId,
       status: schoolClass.status,
     });
     setFormError("");
+    setFormFieldErrors({});
+    setFocusField(requestedFocusField);
     setPageMessage("");
     setPageError("");
     setIsModalOpen(true);
@@ -420,11 +769,19 @@ export default function Classes() {
   function updateForm(event) {
     const { name, value } = event.target;
     setForm((currentForm) => ({ ...currentForm, [name]: value }));
+    setFormError("");
+    setFormFieldErrors((currentErrors) => {
+      if (!currentErrors[name]) return currentErrors;
+      const nextErrors = { ...currentErrors };
+      delete nextErrors[name];
+      return nextErrors;
+    });
   }
 
   async function handleSaveClass(event) {
     event.preventDefault();
     setFormError("");
+    setFormFieldErrors({});
     setPageError("");
 
     if (teachersLoading || teachersError) {
@@ -437,6 +794,13 @@ export default function Classes() {
     const selectedTeacher = teachers.find(
       (teacher) => teacher.uid === form.teacherId,
     );
+    if (!form.gradeLevel || !form.schoolYear) {
+      const field = !form.gradeLevel ? "gradeLevel" : "schoolYear";
+      const label = field === "gradeLevel" ? "Grade level" : "School year";
+      setFormFieldErrors({ [field]: `${label} is required.` });
+      setFocusField(field);
+      return;
+    }
     if (
       form.teacherId &&
       (!selectedTeacher || selectedTeacher.disabled)
@@ -450,18 +814,64 @@ export default function Classes() {
       (schoolClass) =>
         schoolClass.id !== editingClassId &&
         schoolClass.gradeLevel === form.gradeLevel &&
+        schoolClass.schoolYear === form.schoolYear &&
         schoolClass.section.toLowerCase() === section.toLowerCase(),
     );
-
-    if (duplicateClass) {
-      setFormError("That section already exists for the selected grade.");
+    if (duplicateClass || !section || section.length > 30) {
+      const error = duplicateClass
+        ? `A section named '${section}' already exists in ${form.gradeLevel} for ${form.schoolYear}.`
+        : "Section name is required.";
+      setFormFieldErrors({ section: error });
+      setFocusField("section");
       return;
     }
 
+    const capacity = form.capacity === "" ? null : Number(form.capacity);
+    if (
+      form.capacity !== "" &&
+      (!Number.isInteger(capacity) || capacity < 1 || capacity > 100)
+    ) {
+      setFormFieldErrors({
+        capacity: "Capacity must be a whole number between 1 and 100.",
+      });
+      setFocusField("capacity");
+      return;
+    }
+    if (capacity !== null && capacity < (existingClass?.students.length ?? 0)) {
+      const enrolledCount = existingClass?.students.length ?? 0;
+      setFormFieldErrors({
+        capacity: `Capacity cannot be lower than the ${enrolledCount} students already enrolled.`,
+      });
+      setFocusField("capacity");
+      return;
+    }
+
+    const adviserConflict = form.teacherId
+      ? classes.find(
+          (schoolClass) =>
+            schoolClass.id !== editingClassId &&
+            schoolClass.status === "Active" &&
+            schoolClass.schoolYear === form.schoolYear &&
+            schoolClass.teacherId === form.teacherId &&
+            form.status === "Active",
+        )
+      : null;
+    if (adviserConflict) {
+      const teacher = teachers.find((item) => item.uid === form.teacherId);
+      setFormFieldErrors({
+        teacherId: `${teacher?.display_name || "This teacher"} is already an adviser of ${adviserConflict.gradeLevel} - ${adviserConflict.section} for ${form.schoolYear}.`,
+      });
+      setFocusField("teacherId");
+      return;
+    }
+
+    if (formError) setFormError("");
     const body = {
       name: `${form.gradeLevel} - ${section}`,
       grade_level: form.gradeLevel,
       section,
+      school_year: form.schoolYear,
+      capacity,
       lead_teacher_uid: selectedTeacher?.uid ?? null,
       status: form.status.toLowerCase(),
     };
@@ -479,28 +889,33 @@ export default function Classes() {
           body: JSON.stringify(body),
         },
       );
-      const updatedClass = {
-        ...toUiClass(saved, [], accounts),
-        students: existingClass?.students ?? [],
-      };
-      setClasses((currentClasses) =>
-        editingClassId
-          ? currentClasses.map((schoolClass) =>
-              schoolClass.id === editingClassId ? updatedClass : schoolClass,
-            )
-          : [...currentClasses, updatedClass],
-      );
-      setSelectedClassId(updatedClass.id);
-      setPageMessage(
-        editingClassId
-          ? "Class updated successfully."
-          : "Class created successfully.",
-      );
+      const refreshed = await loadClasses(auth.currentUser, accounts);
+      setSelectedClassId(saved.id);
+      setPageMessage(editingClassId ? "Class updated." : "Class created.");
+      setPageMessageType("success");
       setIsModalOpen(false);
       setFormError("");
+      setFormFieldErrors({});
+      if (!refreshed) {
+        setPageError(
+          "The class was saved, but the list could not be refreshed. Reload the page to see the latest data.",
+        );
+      }
     } catch (error) {
       console.error("Could not save class:", error);
-      setFormError(error.message || "Unable to save this class.");
+      const message = error.message || "Unable to save this class.";
+      if (message.includes("already exists")) {
+        setFormFieldErrors({ section: message });
+        setFocusField("section");
+      } else if (message.includes("already an adviser")) {
+        setFormFieldErrors({ teacherId: message });
+        setFocusField("teacherId");
+      } else if (message.includes("Capacity")) {
+        setFormFieldErrors({ capacity: message });
+        setFocusField("capacity");
+      } else {
+        setFormError(message);
+      }
     } finally {
       setIsSavingClass(false);
     }
@@ -965,7 +1380,7 @@ export default function Classes() {
     setPageError("");
     setIsDeactivatingClass(true);
     try {
-      const saved = await requestJson(
+      await requestJson(
         auth.currentUser,
         `${CLASSES_ENDPOINT}/${encodeURIComponent(deletingClass.id)}`,
         {
@@ -974,21 +1389,10 @@ export default function Classes() {
           body: JSON.stringify({ status: "inactive" }),
         },
       );
-      setClasses((currentClasses) =>
-        currentClasses.map((schoolClass) =>
-          schoolClass.id === deletingClass.id
-            ? {
-                ...schoolClass,
-                ...toUiClass(saved, [], accounts),
-                students: schoolClass.students,
-              }
-            : schoolClass,
-        ),
-      );
+      await loadClasses(auth.currentUser, accounts);
       setDeletingClass(null);
-      setPageMessage(
-        `${deletingClass.gradeLevel} - ${deletingClass.section} was deactivated. Its records were retained.`,
-      );
+      setPageMessage("Class deactivated.");
+      setPageMessageType("success");
     } catch (error) {
       console.error("Could not deactivate class:", error);
       setPageError(error.message || "Unable to deactivate this class.");
@@ -997,186 +1401,394 @@ export default function Classes() {
     }
   }
 
+  async function activateClass(schoolClass) {
+    try {
+      await requestJson(
+        auth.currentUser,
+        `${CLASSES_ENDPOINT}/${encodeURIComponent(schoolClass.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "active" }),
+        },
+      );
+      await loadClasses(auth.currentUser, accounts);
+      setSelectedClassId(schoolClass.id);
+      setPageMessage("Class activated.");
+      setPageMessageType("success");
+    } catch (error) {
+      console.error("Could not activate class:", error);
+      setPageError(error.message || "Unable to activate this class.");
+    }
+  }
+
+  function handleClassStatusAction(schoolClass, event) {
+    const trigger =
+      event.currentTarget.closest(".class-overflow")?.querySelector(
+        ".class-overflow-toggle",
+      ) ?? event.currentTarget;
+    setOpenMenuId("");
+    if (schoolClass.status === "Active") {
+      dialogTriggerRef.current = trigger;
+      setSelectedClassId(schoolClass.id);
+      setDeletingClass(schoolClass);
+    } else {
+      trigger.focus();
+      activateClass(schoolClass);
+    }
+  }
+
+  function renderSortHeader(label, column) {
+    const active = sortBy === column;
+    const ariaSort = active
+      ? sortDirection === "asc"
+        ? "ascending"
+        : "descending"
+      : "none";
+    return (
+      <th scope="col" aria-sort={ariaSort}>
+        <button
+          type="button"
+          className="class-sort-button"
+          onClick={() => handleSort(column)}
+        >
+          {label}
+          <span aria-hidden="true">
+            {active ? (sortDirection === "asc" ? "↑" : "↓") : ""}
+          </span>
+        </button>
+      </th>
+    );
+  }
+
+  const pageNumbers = (() => {
+    if (pageCount <= 7) {
+      return Array.from({ length: pageCount }, (_, index) => index + 1);
+    }
+    if (currentPage <= 4) return [1, 2, 3, 4, 5, "...", pageCount];
+    if (currentPage >= pageCount - 3) {
+      return [
+        1,
+        "...",
+        pageCount - 4,
+        pageCount - 3,
+        pageCount - 2,
+        pageCount - 1,
+        pageCount,
+      ];
+    }
+    return [
+      1,
+      "...",
+      currentPage - 1,
+      currentPage,
+      currentPage + 1,
+      "...",
+      pageCount,
+    ];
+  })();
+  const deletingClassAssignmentCount = deletingClass
+    ? assignments.filter(
+        (assignment) =>
+          assignment.class_id === deletingClass.id &&
+          assignment.status === "active",
+      ).length
+    : 0;
+  const canConfirmAssignmentCount =
+    !assignmentsLoading && !assignmentsError;
+
   return (
     <PortalLayout
       role="admin"
       pageClassName="page-admin-classes"
       title="Classes"
-      description=""
-      navigation={<AdminNavigation activePath="/admin/classes" />}
+      description="Manage sections, advisers, and enrolled students."
       headerAction={
         <button
           type="button"
           className="primary-button"
-          disabled={classesLoading || Boolean(classesError)}
+          ref={dialogTriggerRef}
           onClick={openCreateDialog}
         >
-          Create Class
+          + Create Class
         </button>
       }
     >
       <div className="classes-page-content">
-
-      {pageMessage && (
-        <p className="form-message success classes-page-message" role="status">
-          {pageMessage}
-        </p>
-      )}
-      {pageError && (
-        <p className="form-message error classes-page-message" role="alert">
-          {pageError}{" "}
-          {assignmentSyncClassId === selectedClass?.id && (
+        {pageError && (
+          <p className="form-message error classes-page-message" role="alert">
+            {pageError}{" "}
+            {assignmentSyncClassId === selectedClass?.id && (
+              <button
+                type="button"
+                className="classes-retry-button"
+                disabled={isSavingSchedule}
+                onClick={retryScheduleAssignmentSync}
+              >
+                Retry assignment sync
+              </button>
+            )}
+          </p>
+        )}
+        {classesError && (
+          <p className="form-message error classes-teacher-error" role="alert">
+            {classesError}
             <button
               type="button"
               className="classes-retry-button"
-              disabled={isSavingSchedule}
-              onClick={retryScheduleAssignmentSync}
+              onClick={() => {
+                if (auth.currentUser) {
+                  loadClasses(auth.currentUser, accountsRef.current);
+                }
+              }}
             >
-              Retry assignment sync
+              Retry classes
+            </button>
+          </p>
+        )}
+        {teachersError && (
+          <p className="form-message error classes-teacher-error" role="alert">
+            {teachersError}
+            <button
+              type="button"
+              className="classes-retry-button"
+              onClick={() => {
+                if (auth.currentUser) loadTeachers(auth.currentUser);
+              }}
+            >
+              Retry
+            </button>
+          </p>
+        )}
+        {subjectsError && (
+          <p className="form-message error classes-teacher-error" role="alert">
+            {subjectsError}
+            <button
+              type="button"
+              className="classes-retry-button"
+              onClick={() => {
+                if (auth.currentUser) loadSubjects(auth.currentUser);
+              }}
+            >
+              Retry subjects
+            </button>
+          </p>
+        )}
+        {pageMessage && (
+          <div
+            className={`classes-toast ${pageMessageType}`}
+            role={pageMessageType === "error" ? "alert" : "status"}
+            aria-live={pageMessageType === "error" ? "assertive" : "polite"}
+          >
+            <span>{pageMessage}</span>
+            <button
+              type="button"
+              aria-label="Dismiss message"
+              onClick={() => setPageMessage("")}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        <div className="classes-toolbar">
+          <label className="classes-search">
+            <span>Search</span>
+            <input
+              type="search"
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
+              placeholder="Search by section or adviser"
+            />
+          </label>
+          <label>
+            <span>School Year</span>
+            <select
+              value={schoolYearFilter}
+              onChange={(event) => setSchoolYearFilter(event.target.value)}
+            >
+              <option value="">All School Years</option>
+              {schoolYearOptions.map((schoolYear) => (
+                <option key={schoolYear} value={schoolYear}>
+                  {schoolYear}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>Grade Level</span>
+            <select
+              value={gradeFilter}
+              onChange={(event) => setGradeFilter(event.target.value)}
+            >
+              <option value="">All Grades</option>
+              {classGrades.map((grade) => (
+                <option key={grade} value={grade}>
+                  {grade}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>Status</span>
+            <select
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value)}
+            >
+              <option value="">All Statuses</option>
+              <option value="Active">Active</option>
+              <option value="Inactive">Inactive</option>
+            </select>
+          </label>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="classes-clear-filters"
+              onClick={clearFilters}
+            >
+              Clear filters
             </button>
           )}
-        </p>
-      )}
-      {classesError && (
-        <p className="form-message error classes-teacher-error" role="alert">
-          {classesError}{" "}
-          <button
-            type="button"
-            className="classes-retry-button"
-            onClick={() => {
-              if (auth.currentUser) loadClasses(auth.currentUser, accounts);
-            }}
-          >
-            Retry classes
-          </button>
-        </p>
-      )}
-      {teachersError && (
-        <p className="form-message error classes-teacher-error" role="alert">
-          {teachersError}{" "}
-          <button
-            type="button"
-            className="classes-retry-button"
-            onClick={() => {
-              if (auth.currentUser) loadTeachers(auth.currentUser);
-            }}
-          >
-            Retry
-          </button>
-        </p>
-      )}
-      {subjectsError && (
-        <p className="form-message error classes-teacher-error" role="alert">
-          {subjectsError}{" "}
-          <button
-            type="button"
-            className="classes-retry-button"
-            onClick={() => {
-              if (auth.currentUser) loadSubjects(auth.currentUser);
-            }}
-          >
-            Retry subjects
-          </button>
-        </p>
-      )}
+        </div>
 
-      <div className="classes-toolbar">
-        <label className="classes-search">
-          <span>Search classes</span>
-          <input
-            type="search"
-            value={searchTerm}
-            onChange={(event) => setSearchTerm(event.target.value)}
-            placeholder="Search by section or teacher"
-          />
-        </label>
-        <label>
-          <span>Grade level</span>
-          <select
-            value={gradeFilter}
-            onChange={(event) => setGradeFilter(event.target.value)}
-          >
-            <option value="">All grades</option>
-            {classGrades.map((grade) => (
-              <option key={grade} value={grade}>
-                {grade}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>Status</span>
-          <select
-            value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-          >
-            <option value="">All statuses</option>
-            <option value="Active">Active</option>
-            <option value="Inactive">Inactive</option>
-          </select>
-        </label>
-      </div>
+        <div className="classes-workspace">
+          <section className="classes-panel" aria-labelledby="classes-list-title">
+            <div className="section-header classes-panel-header">
+              <h3 id="classes-list-title">Class List</h3>
+              <span>
+                {filteredClasses.length === 0
+                  ? "No classes"
+                  : filteredClasses.length === 1
+                    ? "1 class"
+                    : totalPageCount > 1
+                      ? `Showing ${firstVisibleClass}-${lastVisibleClass} of ${filteredClasses.length} classes`
+                      : `${filteredClasses.length} classes`}
+              </span>
+            </div>
 
-      <div className="classes-workspace">
-        <section className="classes-panel" aria-labelledby="classes-list-title">
-          <div className="section-header classes-panel-header">
-            <h3 id="classes-list-title">Class List</h3>
-            <span>
-              Showing {firstVisibleClass}–{lastVisibleClass} of{" "}
-              {filteredClasses.length} classes
-            </span>
-          </div>
-
-          {classesLoading ? (
-            <div className="empty-state classes-empty-state">
-              <p>Loading classes...</p>
-            </div>
-          ) : classesError ? (
-            <div className="empty-state classes-empty-state">
-              <p>Class data could not be loaded.</p>
-            </div>
-          ) : filteredClasses.length === 0 ? (
-            <div className="empty-state classes-empty-state">
-              <p>No classes match these filters.</p>
-            </div>
-          ) : (
-            <div className="classes-table-wrap">
-              <table className="classes-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Grade Level</th>
-                    <th scope="col">Section</th>
-                    <th scope="col">Adviser</th>
-                    <th scope="col">Students</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">
-                      <span className="visually-hidden">Actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleClasses.map((schoolClass) => {
-                    return (
+            {classesLoading && classes.length === 0 ? (
+              <div className="classes-skeleton" aria-label="Loading classes">
+                {Array.from({ length: 4 }, (_, index) => (
+                  <div className="classes-skeleton-row" key={index}>
+                    {Array.from({ length: 7 }, (_, cell) => (
+                      <span key={cell} />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ) : classesError && classes.length === 0 ? (
+              <div className="empty-state classes-empty-state">
+                <div>
+                  <p>Could not load classes.</p>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      if (auth.currentUser) loadClasses(auth.currentUser, accounts);
+                    }}
+                  >
+                    Try again
+                  </button>
+                </div>
+              </div>
+            ) : filteredClasses.length === 0 ? (
+              <div className="empty-state classes-empty-state">
+                {classes.length === 0 ? (
+                  <div className="classes-first-empty">
+                    <span aria-hidden="true">▧</span>
+                    <p>No classes yet.</p>
+                    <p>Create your first class to get started.</p>
+                    <button
+                      type="button"
+                      className="primary-button"
+                      onClick={openCreateDialog}
+                    >
+                      + Create Class
+                    </button>
+                  </div>
+                ) : (
+                  <div>
+                    <p>No classes match your filters.</p>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={clearFilters}
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="classes-table-wrap">
+                <table className="classes-table">
+                  <thead>
+                    <tr>
+                      {renderSortHeader("Level", "grade")}
+                      {renderSortHeader("Section", "section")}
+                      {renderSortHeader("School Year", "schoolYear")}
+                      <th scope="col">Adviser</th>
+                      {renderSortHeader("Students", "students")}
+                      {renderSortHeader("Status", "status")}
+                      <th scope="col" className="classes-actions-heading">
+                        Actions
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleClasses.map((schoolClass) => (
                       <tr
                         key={schoolClass.id}
-                        className={
-                          selectedClass?.id === schoolClass.id
-                            ? "selected"
-                            : ""
-                        }
+                        tabIndex={0}
+                        aria-selected={selectedClassId === schoolClass.id}
+                        className={[
+                          selectedClassId === schoolClass.id ? "selected" : "",
+                          schoolClass.status === "Inactive" ? "inactive-row" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                        onClick={() => setSelectedClassId(schoolClass.id)}
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setSelectedClassId(schoolClass.id);
+                          }
+                        }}
                       >
                         <td>{schoolClass.gradeLevel}</td>
                         <td>
-                          <button
-                            type="button"
-                            className="class-select-button"
-                            onClick={() => setSelectedClassId(schoolClass.id)}
-                          >
+                          <strong className="class-section-name">
                             {schoolClass.section}
-                          </button>
+                          </strong>
                         </td>
-                        <td>{getTeacherName(schoolClass.teacherId)}</td>
-                        <td>{schoolClass.students.length}</td>
+                        <td>{schoolClass.schoolYear}</td>
+                        <td className="class-adviser-cell">
+                          {schoolClass.teacherId ? (
+                            <span
+                              className="class-adviser-name"
+                              title={getTeacherName(schoolClass.teacherId)}
+                            >
+                              {getTeacherName(schoolClass.teacherId)}
+                            </span>
+                          ) : (
+                            <span className="class-unassigned-badge">
+                              No adviser
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          className={
+                            schoolClass.capacity !== null &&
+                            schoolClass.students.length >= schoolClass.capacity
+                              ? "class-students-at-capacity"
+                              : ""
+                          }
+                        >
+                          {schoolClass.capacity
+                            ? `${schoolClass.students.length} / ${schoolClass.capacity}`
+                            : schoolClass.students.length}
+                        </td>
                         <td>
                           <span
                             className={`class-status ${schoolClass.status.toLowerCase()}`}
@@ -1184,218 +1796,481 @@ export default function Classes() {
                             {schoolClass.status}
                           </span>
                         </td>
-                        <td>
-                          <button
-                            type="button"
-                            className="class-edit-button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setSelectedClassId(schoolClass.id);
-                            }}
-                          >
-                            View
-                          </button>{" "}
-                          <button
-                            type="button"
-                            className="class-edit-button"
-                            onClick={() => openEditDialog(schoolClass)}
-                          >
-                            Edit
-                          </button>
-                          {" "}
-                          <button
-                            type="button"
-                            className="class-edit-button class-delete-button"
-                            disabled={schoolClass.status === "Inactive"}
-                            onClick={() => setDeletingClass(schoolClass)}
-                          >
-                            Deactivate
-                          </button>
+                        <td className="class-actions-cell">
+                          <div className="class-row-actions">
+                            <button
+                              type="button"
+                              className="class-edit-button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openEditDialog(schoolClass, event);
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <div
+                              className="class-overflow"
+                              ref={
+                                openMenuId === schoolClass.id
+                                  ? overflowMenuRef
+                                  : null
+                              }
+                            >
+                              <button
+                                type="button"
+                                className="class-overflow-toggle"
+                                ref={
+                                  openMenuId === schoolClass.id
+                                    ? overflowToggleRef
+                                    : null
+                                }
+                                aria-label={`More actions for ${schoolClass.gradeLevel} Section ${schoolClass.section}`}
+                                aria-haspopup="menu"
+                                aria-expanded={openMenuId === schoolClass.id}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setOpenMenuId((openId) =>
+                                    openId === schoolClass.id
+                                      ? ""
+                                      : schoolClass.id,
+                                  );
+                                }}
+                              >
+                                ⋯
+                              </button>
+                              {openMenuId === schoolClass.id && (
+                                <div
+                                  className="class-overflow-menu"
+                                  role="menu"
+                                  aria-label={`Actions for ${schoolClass.gradeLevel} Section ${schoolClass.section}`}
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className={
+                                      schoolClass.status === "Active"
+                                        ? "class-menu-danger"
+                                        : ""
+                                    }
+                                    autoFocus
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      handleClassStatusAction(schoolClass, event);
+                                    }}
+                                  >
+                                    {schoolClass.status === "Active"
+                                      ? "Deactivate"
+                                      : "Activate"}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
                         </td>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-          <nav className="classes-pagination" aria-label="Class list pages">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}
-              disabled={currentPage === 1}
-            >
-              Previous
-            </button>
-            <div className="classes-page-numbers">
-              {Array.from({ length: pageCount }, (_, index) => index + 1).map(
-                (page) => (
-                  <button
-                    type="button"
-                    key={page}
-                    className={`classes-page-number${currentPage === page ? " active" : ""}`}
-                    aria-current={currentPage === page ? "page" : undefined}
-                    onClick={() => setCurrentPage(page)}
-                  >
-                    {page}
-                  </button>
-                ),
-              )}
-            </div>
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() =>
-                setCurrentPage((page) => Math.min(pageCount, page + 1))
-              }
-              disabled={currentPage === pageCount}
-            >
-              Next
-            </button>
-          </nav>
-        </section>
-
-        <section
-          className="classes-panel class-details"
-          aria-labelledby="class-details-title"
-        >
-          <div className="section-header classes-panel-header">
-            <h3 id="class-details-title">Class Details</h3>
-          </div>
-          {selectedClass ? (
-            <div className="class-details-content">
-              <dl className="class-summary">
-                <div>
-                  <dt>Grade Level</dt>
-                  <dd>{selectedClass.gradeLevel}</dd>
-                </div>
-                <div>
-                  <dt>Section</dt>
-                  <dd>{selectedClass.section}</dd>
-                </div>
-                <div>
-                  <dt>Adviser</dt>
-                  <dd>{getTeacherName(selectedClass.teacherId)}</dd>
-                </div>
-                <div>
-                  <dt>Status</dt>
-                  <dd>{selectedClass.status}</dd>
-                </div>
-              </dl>
-              <div className="class-students-heading">
-                <h4>Students</h4>
-                <span>{selectedClass.students.length}</span>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-              <button
-                type="button"
-                className="secondary-button class-view-students"
-                onClick={() => openStudents(selectedClass)}
-              >
-                Students
-              </button>
-              {selectedClass.students.length > 0 ? (
-                <ul className="class-student-list">
-                  {selectedClass.students.map((student) => (
-                    <li key={student.id}>
-                      <span>{student.name}</span>
-                      <span>{student.id}</span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="class-students-empty">
-                  No students are assigned to this class.
-                </p>
-              )}
-              <div className="class-schedule-heading">
-                <h4>Schedule</h4>
+            )}
+            {totalPageCount > 1 && !classesLoading && !classesError && (
+              <nav className="classes-pagination" aria-label="Class list pages">
                 <button
                   type="button"
                   className="secondary-button"
-                  onClick={() => openScheduleDialog(selectedClass)}
-                  disabled={
-                    subjectsLoading ||
-                    teachersLoading ||
-                    Boolean(subjectsError || teachersError) ||
-                    selectedClass.status !== "Active"
-                  }
+                  onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}
+                  disabled={currentPage === 1}
                 >
-                  Add Schedule
+                  Previous
                 </button>
-              </div>
-              {subjectsLoading ? (
-                <p className="class-schedule-empty">Loading subjects...</p>
-              ) : (selectedClass.schedule ?? []).length ? (
-                <div className="class-schedule-list">
-                  {weekdays.map((day) => {
-                    const entries = (selectedClass.schedule ?? [])
-                      .filter((entry) => entry.day === day)
-                      .sort((first, second) =>
-                        first.startTime.localeCompare(second.startTime),
-                      );
-                    if (!entries.length) return null;
-                    return (
-                      <div className="class-schedule-day" key={day}>
-                        <h5>{day}</h5>
-                        {entries.map((entry) => {
-                          const subject = subjects.find(
-                            (item) => item.id === entry.subjectId,
-                          );
-                          return (
-                            <div className="class-schedule-entry" key={entry.id}>
-                              <div>
-                                <strong>
-                                  {entry.startTime} - {entry.endTime}
-                                </strong>
-                                <span>
-                                  {subject?.name ?? "Unavailable subject"}
-                                </span>
-                                <span>{getTeacherName(entry.teacherId)}</span>
-                              </div>
-                              <div className="class-schedule-actions">
-                                <button
-                                  type="button"
-                                  className="class-edit-button"
-                                  disabled={isSavingSchedule}
-                                  onClick={() =>
-                                    openScheduleDialog(selectedClass, entry)
-                                  }
-                                >
-                                  Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  className="class-edit-button class-delete-button"
-                                  disabled={
-                                    isSavingSchedule ||
-                                    selectedClass.status !== "Active"
-                                  }
-                                  onClick={() => deleteScheduleEntry(entry.id)}
-                                >
-                                  Delete
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
+                <div className="classes-page-numbers">
+                  {pageNumbers.map((page, index) =>
+                    page === "..." ? (
+                      <span
+                        className="classes-page-ellipsis"
+                        key={`ellipsis-${index}`}
+                      >
+                        …
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        key={page}
+                        className={`classes-page-number${currentPage === page ? " active" : ""}`}
+                        aria-current={currentPage === page ? "page" : undefined}
+                        onClick={() => setCurrentPage(page)}
+                      >
+                        {page}
+                      </button>
+                    ),
+                  )}
                 </div>
-              ) : (
-                <p className="class-schedule-empty">
-                  No schedule entries for this section.
-                </p>
-              )}
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() =>
+                    setCurrentPage((page) => Math.min(pageCount, page + 1))
+                  }
+                  disabled={currentPage === pageCount}
+                >
+                  Next
+                </button>
+              </nav>
+            )}
+          </section>
+
+          <section
+            className="classes-panel class-details"
+            aria-labelledby="class-details-title"
+          >
+            <div className="section-header classes-panel-header class-details-sticky-header">
+              <h3 id="class-details-title">Class Details</h3>
             </div>
-          ) : (
-            <div className="empty-state classes-empty-state">
-              <p>Select a class to see its details.</p>
-            </div>
-          )}
-        </section>
-      </div>
+            {selectedClass ? (
+              <div className="class-details-content">
+                <div className="class-details-title-row">
+                  <div>
+                    <h4>
+                      {selectedClass.gradeLevel} - {selectedClass.section}
+                    </h4>
+                    <p>School Year {selectedClass.schoolYear}</p>
+                  </div>
+                  <div className="class-details-actions">
+                    <span
+                      className={`class-status ${selectedClass.status.toLowerCase()}`}
+                    >
+                      {selectedClass.status}
+                    </span>
+                    <button
+                      type="button"
+                      className="class-edit-button"
+                      onClick={(event) => openEditDialog(selectedClass, event)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className={`class-detail-status-button${selectedClass.status === "Inactive" ? " activate" : " deactivate"}`}
+                      onClick={(event) =>
+                        handleClassStatusAction(selectedClass, event)
+                      }
+                    >
+                      {selectedClass.status === "Active"
+                        ? "Deactivate"
+                        : "Activate"}
+                    </button>
+                  </div>
+                </div>
+
+                <section className="class-detail-section">
+                  <h4>Overview</h4>
+                  <dl className="class-summary">
+                    <div>
+                      <dt>Adviser</dt>
+                      <dd>
+                        {selectedClass.teacherId ? (
+                          <a
+                            href={`/admin/teachers?teacher=${encodeURIComponent(selectedClass.teacherId)}`}
+                          >
+                            {getTeacherName(selectedClass.teacherId)}
+                          </a>
+                        ) : (
+                          <div className="class-unassigned-details">
+                            <span className="class-unassigned-badge">
+                              No adviser assigned
+                            </span>
+                            <button
+                              type="button"
+                              className="class-inline-action"
+                              onClick={(event) =>
+                                openEditDialog(selectedClass, event, "teacherId")
+                              }
+                            >
+                              Assign adviser
+                            </button>
+                          </div>
+                        )}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Capacity</dt>
+                      <dd>
+                        {selectedClass.capacity ? (
+                          <>
+                            <span>
+                              {selectedClass.students.length} of{" "}
+                              {selectedClass.capacity} seats used
+                            </span>
+                            <div
+                              className="class-capacity-track"
+                              role="progressbar"
+                              aria-label="Class capacity"
+                              aria-valuemin="0"
+                              aria-valuemax={selectedClass.capacity}
+                              aria-valuenow={Math.min(
+                                selectedClass.students.length,
+                                selectedClass.capacity,
+                              )}
+                            >
+                              <span
+                                className={[
+                                  "class-capacity-fill",
+                                  selectedClass.students.length >=
+                                  selectedClass.capacity
+                                    ? "full"
+                                    : selectedClass.students.length /
+                                          selectedClass.capacity >=
+                                        0.9
+                                      ? "near-full"
+                                      : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join(" ")}
+                                style={{
+                                  width: `${Math.min(
+                                    100,
+                                    (selectedClass.students.length /
+                                      selectedClass.capacity) *
+                                      100,
+                                  )}%`,
+                                }}
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          "No capacity limit"
+                        )}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Created</dt>
+                      <dd>{formatClassDate(selectedClass.createdAt)}</dd>
+                    </div>
+                    <div>
+                      <dt>Last updated</dt>
+                      <dd>{formatClassDate(selectedClass.updatedAt)}</dd>
+                    </div>
+                  </dl>
+                </section>
+
+                <section className="class-detail-section">
+                  <div className="class-detail-heading">
+                    <h4>Subjects and Teachers</h4>
+                    <span
+                      className={
+                        coveredSubjectCount < selectedSubjects.length
+                          ? "class-coverage-warning"
+                          : ""
+                      }
+                    >
+                      {coveredSubjectCount} of {selectedSubjects.length} subjects
+                      have teachers
+                    </span>
+                  </div>
+                  {assignmentsLoading ? (
+                    <p className="class-schedule-empty">
+                      Loading teaching assignments...
+                    </p>
+                  ) : assignmentsError ? (
+                    <p className="class-schedule-empty">
+                      Teacher assignments are not available yet.
+                      <button
+                        type="button"
+                        className="classes-retry-button"
+                        onClick={() => {
+                          if (auth.currentUser) {
+                            loadAssignments(auth.currentUser);
+                          }
+                        }}
+                      >
+                        Retry assignments
+                      </button>
+                    </p>
+                  ) : selectedSubjects.length ? (
+                    <ul className="class-subject-list">
+                      {selectedSubjects.map((subject) => {
+                        const assignmentUrl = new URLSearchParams({
+                          grade: selectedClass.gradeLevel,
+                          class: selectedClass.id,
+                          subject: subject.id,
+                        });
+                        return (
+                          <li key={subject.id}>
+                            <div className="class-subject-name">
+                              <strong>{subject.name}</strong>
+                              <span>{subject.code}</span>
+                            </div>
+                            {subject.assignedTeachers.length ? (
+                              <span className="class-assigned-teacher">
+                                {subject.assignedTeachers.join(", ")}
+                              </span>
+                            ) : (
+                              <div className="class-unassigned-details">
+                                <span className="class-unassigned-badge">
+                                  Unassigned
+                                </span>
+                                <a
+                                  className="class-inline-action"
+                                  href={`/admin/teachers?${assignmentUrl.toString()}`}
+                                >
+                                  Assign
+                                </a>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <p className="class-schedule-empty">
+                      No active subjects are offered for this grade.
+                    </p>
+                  )}
+                </section>
+
+                <section className="class-detail-section">
+                  <div className="class-detail-heading">
+                    <h4>Students ({selectedClass.students.length})</h4>
+                    <button
+                      type="button"
+                      className="secondary-button class-view-students"
+                      onClick={() => openStudents(selectedClass)}
+                    >
+                      Manage students
+                    </button>
+                  </div>
+                  {selectedClass.students.length ? (
+                    <>
+                      <ul className="class-student-list">
+                        {(expandedStudentsClassId === selectedClass.id
+                          ? selectedClass.students
+                          : selectedClass.students.slice(0, 10)
+                        )
+                          .map((student) => (
+                            <li key={student.uid}>
+                              <span>{student.name}</span>
+                              <span>{student.id}</span>
+                            </li>
+                          ))}
+                      </ul>
+                      {selectedClass.students.length > 10 && (
+                        <button
+                          type="button"
+                          className="class-inline-action"
+                          onClick={() =>
+                            setExpandedStudentsClassId((current) =>
+                              current === selectedClass.id ? "" : selectedClass.id,
+                            )
+                          }
+                        >
+                          {expandedStudentsClassId === selectedClass.id
+                            ? "Show fewer"
+                            : `View all (${selectedClass.students.length})`}
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <p className="class-students-empty">
+                      No students enrolled yet.
+                    </p>
+                  )}
+                </section>
+
+                <section className="class-detail-section">
+                  <div className="class-schedule-heading">
+                    <h4>Schedule</h4>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => openScheduleDialog(selectedClass)}
+                      disabled={
+                        subjectsLoading ||
+                        teachersLoading ||
+                        Boolean(subjectsError || teachersError) ||
+                        selectedClass.status !== "Active"
+                      }
+                    >
+                      Add Schedule
+                    </button>
+                  </div>
+                  {subjectsLoading ? (
+                    <p className="class-schedule-empty">Loading subjects...</p>
+                  ) : (selectedClass.schedule ?? []).length ? (
+                    <div className="class-schedule-list">
+                      {weekdays.map((day) => {
+                        const entries = (selectedClass.schedule ?? [])
+                          .filter((entry) => entry.day === day)
+                          .sort((first, second) =>
+                            first.startTime.localeCompare(second.startTime),
+                          );
+                        if (!entries.length) return null;
+                        return (
+                          <div className="class-schedule-day" key={day}>
+                            <h5>{day}</h5>
+                            {entries.map((entry) => {
+                              const subject = subjects.find(
+                                (item) => item.id === entry.subjectId,
+                              );
+                              return (
+                                <div
+                                  className="class-schedule-entry"
+                                  key={entry.id}
+                                >
+                                  <div>
+                                    <strong>
+                                      {entry.startTime} - {entry.endTime}
+                                    </strong>
+                                    <span>
+                                      {subject?.name ?? "Unavailable subject"}
+                                    </span>
+                                    <span>{getTeacherName(entry.teacherId)}</span>
+                                  </div>
+                                  <div className="class-schedule-actions">
+                                    <button
+                                      type="button"
+                                      className="class-edit-button"
+                                      disabled={isSavingSchedule}
+                                      onClick={() =>
+                                        openScheduleDialog(selectedClass, entry)
+                                      }
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="class-edit-button class-delete-button"
+                                      disabled={
+                                        isSavingSchedule ||
+                                        selectedClass.status !== "Active"
+                                      }
+                                      onClick={() =>
+                                        deleteScheduleEntry(entry.id)
+                                      }
+                                    >
+                                      Delete
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="class-schedule-empty">
+                      No schedule entries for this section.
+                    </p>
+                  )}
+                </section>
+              </div>
+            ) : (
+              <div className="empty-state classes-empty-state">
+                <p>Select a class to see its details.</p>
+              </div>
+            )}
+          </section>
+        </div>
 
       <ClassStudentsDialog
         studentsClass={studentsClass}
@@ -1442,7 +2317,29 @@ export default function Classes() {
       )}
 
       {deletingClass && (
-        <div className="modal-overlay active">
+        <div
+          className="modal-overlay active"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setDeletingClass(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setDeletingClass(null);
+            if (event.key !== "Tab") return;
+            const buttons = event.currentTarget.querySelectorAll(
+              "button:not([disabled])",
+            );
+            if (!buttons.length) return;
+            const first = buttons[0];
+            const last = buttons[buttons.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+              event.preventDefault();
+              last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+              event.preventDefault();
+              first.focus();
+            }
+          }}
+        >
           <section
             className="modal class-delete-confirmation"
             role="alertdialog"
@@ -1452,24 +2349,54 @@ export default function Classes() {
           >
             <div className="modal-header">
               <div>
-                <h3 id="delete-class-title">Deactivate Class?</h3>
+                <h3 id="delete-class-title">
+                  Deactivate {deletingClass.gradeLevel} -{" "}
+                  {deletingClass.section}?
+                </h3>
                 <p id="delete-class-description">
-                  Are you sure you want to deactivate{" "}
-                  <strong>
-                    {deletingClass.gradeLevel} - {deletingClass.section}
-                  </strong>
-                  ?
+                  {deletingClass.students.length ||
+                  (canConfirmAssignmentCount &&
+                    deletingClassAssignmentCount) ? (
+                    <>
+                      This class has {deletingClass.students.length} enrolled
+                      student{deletingClass.students.length === 1 ? "" : "s"}{" "}
+                      and{" "}
+                      {canConfirmAssignmentCount
+                        ? deletingClassAssignmentCount
+                        : "an unknown number of"}{" "}
+                      teaching assignment
+                      {canConfirmAssignmentCount &&
+                      deletingClassAssignmentCount === 1
+                        ? ""
+                        : "s"}
+                      . Deactivating it hides it from active lists but does not
+                      delete any records. You can reactivate it later.
+                    </>
+                  ) : !canConfirmAssignmentCount ? (
+                    <>
+                      This class has {deletingClass.students.length} enrolled
+                      student{deletingClass.students.length === 1 ? "" : "s"}.
+                      The number of active teaching assignments could not be
+                      confirmed. Deactivating it hides it from active lists but
+                      does not delete any records. You can reactivate it later.
+                    </>
+                  ) : (
+                    <>
+                      This class has no enrolled students or active teaching
+                      assignments. Deactivating it hides it from active lists
+                      but does not delete any records. You can reactivate it
+                      later.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
-            <p className="class-delete-warning">
-              The class and its memberships will be retained. Teachers will no
-              longer see this class until it is reactivated.
-            </p>
             <div className="modal-actions class-students-modal-actions">
               <button
                 type="button"
                 className="secondary-button"
+                ref={confirmationCancelRef}
+                autoFocus
                 disabled={isDeactivatingClass}
                 onClick={() => setDeletingClass(null)}
               >
@@ -1481,7 +2408,7 @@ export default function Classes() {
                 disabled={isDeactivatingClass}
                 onClick={deleteSelectedSection}
               >
-                {isDeactivatingClass ? "Deactivating..." : "Deactivate Class"}
+                {isDeactivatingClass ? "Deactivating..." : "Deactivate"}
               </button>
             </div>
           </section>
@@ -1494,8 +2421,12 @@ export default function Classes() {
         editingClassId={editingClassId}
         form={form}
         formError={formError}
+        formFieldErrors={formFieldErrors}
+        focusField={focusField}
         classGrades={classGrades}
+        schoolYearOptions={schoolYearOptions}
         teachers={teachers}
+        classes={classes}
         teachersLoading={teachersLoading}
         teachersError={teachersError}
         onClose={closeDialog}

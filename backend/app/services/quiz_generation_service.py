@@ -15,6 +15,7 @@ from app.models.generation import (
     GeneratedQuiz,
     IdentificationQuestion,
     MultipleChoiceQuestion,
+    QUESTION_TYPES,
     QuestionType,
     QuizGenerationRequest,
     TrueFalseQuestion,
@@ -184,7 +185,7 @@ class QuizGenerationService:
         llm_response: LLMResponse = self.llm_client.generate_structured(
             prompt=user_prompt,
             system_instruction=system_instruction,
-            schema=build_quiz_response_schema(),
+            schema=build_quiz_response_schema(request.question_counts),
         )
 
         data = llm_response.parsed_json
@@ -194,10 +195,33 @@ class QuizGenerationService:
                 details={"received_type": type(data).__name__},
             )
 
-        raw_questions = data.get("questions")
-        if not isinstance(raw_questions, list):
+        question_data = data.get("questions")
+        if isinstance(question_data, list):
+            raw_questions = question_data
+        elif isinstance(question_data, dict):
+            expected_types = set(QUESTION_TYPES)
+            received_types = set(question_data)
+            if received_types != expected_types:
+                raise SchemaValidationError(
+                    "Model output must include exactly one question array for each question type.",
+                    details={
+                        "missing_types": sorted(expected_types - received_types),
+                        "unexpected_types": sorted(received_types - expected_types),
+                    },
+                )
+
+            raw_questions = []
+            for question_type in QUESTION_TYPES:
+                type_questions = question_data[question_type]
+                if not isinstance(type_questions, list):
+                    raise SchemaValidationError(
+                        f"Model output for '{question_type}' must be an array.",
+                        details={"question_type": question_type},
+                    )
+                raw_questions.extend(type_questions)
+        else:
             raise SchemaValidationError(
-                "Model output is missing a 'questions' array.",
+                "Model output is missing a valid 'questions' array or question-type object.",
                 details={"response_keys": list(data.keys())},
             )
 

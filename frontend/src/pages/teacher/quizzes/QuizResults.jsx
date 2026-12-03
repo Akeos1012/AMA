@@ -1,0 +1,362 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { authenticatedFetch } from "../../../services/api.js";
+import "./QuizResults.css";
+
+function answerLabel(value) {
+  if (value === true) return "True";
+  if (value === false) return "False";
+  if (value === null || value === undefined || value === "") return "No answer";
+  return String(value);
+}
+
+function correctnessLabel(value) {
+  return {
+    correct: "Correct",
+    incorrect: "Incorrect",
+    partially_correct: "Partially correct",
+    pending: "Awaiting essay grading",
+    not_submitted: "Not submitted",
+  }[value] || "Unavailable";
+}
+
+function scoreLabel(score) {
+  if (!score) return "Not submitted";
+  const points = `${score.earned_points} / ${score.possible_points} points`;
+  return score.is_final
+    ? `${points} (${score.percentage}%)`
+    : `${points} — provisional; ${score.pending_essay_count} essay question(s) pending`;
+}
+
+async function responseError(response, fallback) {
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (typeof payload?.detail === "string") return payload.detail;
+  if (response.status === 401 || response.status === 403) {
+    return "Your teacher access could not be verified.";
+  }
+  return fallback;
+}
+
+export default function QuizResults({ quiz, user, onBack }) {
+  const [results, setResults] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [selectedUid, setSelectedUid] = useState("");
+  const [detail, setDetail] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
+  const [rubricScores, setRubricScores] = useState({});
+  const [savingGrade, setSavingGrade] = useState(false);
+  const [gradeMessage, setGradeMessage] = useState("");
+  const [gradeError, setGradeError] = useState("");
+  const detailRequestId = useRef(0);
+
+  const loadResults = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(quiz.id)}/results`,
+      );
+      if (!response.ok) {
+        setError(await responseError(response, "Unable to load quiz results."));
+        setResults(null);
+        return;
+      }
+      const payload = await response.json();
+      if (!payload || !Array.isArray(payload.students)) {
+        throw new Error("The quiz results response was invalid.");
+      }
+      setResults(payload);
+    } catch (requestError) {
+      console.error("Could not load quiz results:", requestError);
+      setError("Unable to load quiz results. Please try again.");
+      setResults(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [quiz.id, user]);
+
+  useEffect(() => {
+    loadResults();
+    return () => {
+      detailRequestId.current += 1;
+    };
+  }, [loadResults]);
+
+  const loadStudentDetail = async (studentUid) => {
+    const requestId = detailRequestId.current + 1;
+    detailRequestId.current = requestId;
+    setSelectedUid(studentUid);
+    setDetail(null);
+    setDetailError("");
+    setGradeError("");
+    setGradeMessage("");
+    setDetailLoading(true);
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(quiz.id)}/results/${encodeURIComponent(studentUid)}`,
+      );
+      if (!response.ok) {
+        const message = await responseError(
+          response,
+          "This submission is no longer available.",
+        );
+        if (detailRequestId.current === requestId) setDetailError(message);
+        return;
+      }
+      const payload = await response.json();
+      if (!Array.isArray(payload?.questions)) {
+        throw new Error("The student results response was invalid.");
+      }
+      if (detailRequestId.current !== requestId) return;
+      setDetail(payload);
+      setRubricScores(
+        Object.fromEntries(
+          payload.questions
+            .filter((question) => question.question_type === "essay")
+            .map((question) => [
+              question.question_id,
+              question.rubric.map((criterion) => criterion.met === true),
+            ]),
+        ),
+      );
+    } catch (requestError) {
+      console.error("Could not load student quiz results:", requestError);
+      if (detailRequestId.current === requestId) {
+        setDetailError("Unable to load this submission. Please try again.");
+      }
+    } finally {
+      if (detailRequestId.current === requestId) setDetailLoading(false);
+    }
+  };
+
+  const saveEssayGrades = async (event) => {
+    event.preventDefault();
+    if (!detail || savingGrade) return;
+    setSavingGrade(true);
+    setGradeError("");
+    setGradeMessage("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(quiz.id)}/results/${encodeURIComponent(selectedUid)}/grade`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            essay_grades: detail.questions
+              .filter((question) => question.question_type === "essay")
+              .map((question) => ({
+                question_id: question.question_id,
+                rubric_scores: rubricScores[question.question_id],
+              })),
+          }),
+        },
+      );
+      if (!response.ok) {
+        setGradeError(await responseError(response, "Unable to save essay grades."));
+        return;
+      }
+      const payload = await response.json();
+      setDetail(payload);
+      setRubricScores(
+        Object.fromEntries(
+          payload.questions
+            .filter((question) => question.question_type === "essay")
+            .map((question) => [
+              question.question_id,
+              question.rubric.map((criterion) => criterion.met === true),
+            ]),
+        ),
+      );
+      setGradeMessage("Essay grading saved.");
+      await loadResults();
+    } catch (requestError) {
+      console.error("Could not save essay grades:", requestError);
+      setGradeError("Unable to save essay grades. Please try again.");
+    } finally {
+      setSavingGrade(false);
+    }
+  };
+
+  return (
+    <section className="quiz-results" aria-labelledby="quiz-results-title">
+      <header className="quiz-results-header">
+        <div>
+          <p className="quiz-eyebrow">Published quiz results</p>
+          <h3 id="quiz-results-title">{quiz.published_title || quiz.title}</h3>
+          <p>
+            Target: {quiz.published_grade_level || "Unknown"} —{" "}
+            {quiz.published_section || "Unknown"}
+          </p>
+        </div>
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={onBack}
+          disabled={savingGrade}
+        >
+          Back to Published Quizzes
+        </button>
+      </header>
+
+      {loading ? (
+        <p className="quiz-loading-message" role="status">Loading quiz results...</p>
+      ) : error ? (
+        <div className="quiz-form-message error" role="alert">
+          {error}
+          <button type="button" className="secondary-button" onClick={loadResults}>
+            Retry
+          </button>
+        </div>
+      ) : results ? (
+        <>
+          <div className="quiz-results-summary" aria-label="Quiz completion summary">
+            <p><strong>Total students assigned:</strong> {results.total_students_assigned}</p>
+            <p><strong>Submitted:</strong> {results.students_submitted}</p>
+            <p><strong>Completion:</strong> {results.completion_percentage}%</p>
+          </div>
+
+          {results.students.length === 0 ? (
+            <p className="quiz-empty-message">No active students are assigned to this class.</p>
+          ) : (
+            <div className="quiz-results-layout">
+              <section aria-labelledby="quiz-results-students-title">
+                <h4 id="quiz-results-students-title">Students</h4>
+                <ul className="quiz-results-student-list">
+                  {results.students.map((student) => (
+                    <li key={student.student_uid}>
+                      <div>
+                        <strong>{student.name}</strong>
+                        <span>{scoreLabel(student.score)}</span>
+                      </div>
+                      {student.submitted ? (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          aria-pressed={selectedUid === student.student_uid}
+                          disabled={savingGrade}
+                          onClick={() => loadStudentDetail(student.student_uid)}
+                        >
+                          {selectedUid === student.student_uid
+                            ? "Selected"
+                            : "View answers"}
+                        </button>
+                      ) : (
+                        <span className="quiz-results-not-submitted">Not submitted</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+
+              <section
+                className="quiz-results-detail"
+                aria-labelledby="quiz-results-detail-title"
+                aria-live="polite"
+              >
+                <h4 id="quiz-results-detail-title">Submitted answers</h4>
+                {detailLoading && (
+                  <p className="quiz-loading-message" role="status">
+                    Loading student answers...
+                  </p>
+                )}
+                {detailError && <p className="quiz-form-message error" role="alert">{detailError}</p>}
+                {!detail && !detailLoading && !detailError && (
+                  <p className="quiz-empty-message">Select a submitted student to inspect answers.</p>
+                )}
+                {detail && (
+                  <>
+                    <p className="quiz-results-final-score">
+                      <strong>{detail.student.name}:</strong>{" "}
+                      {scoreLabel(detail.student.score)}
+                    </p>
+                    <div className="quiz-result-question-list">
+                      {detail.questions.map((question) => (
+                        <article className="quiz-result-question" key={question.question_id}>
+                          <h5>
+                            Question {question.question_id + 1}: {question.prompt}
+                          </h5>
+                          <p><strong>Student answer:</strong> {answerLabel(question.student_answer)}</p>
+                          <p><strong>Correct answer:</strong>{" "}
+                            {question.question_type === "essay" && question.correct_answer === null
+                              ? "No single sample answer; assess using the rubric."
+                              : answerLabel(question.correct_answer)}
+                          </p>
+                          <p>
+                            <strong>Result:</strong> {correctnessLabel(question.correctness)}
+                            {" — "}{question.earned_points} / {question.possible_points} points
+                          </p>
+                          {question.rubric.length > 0 && (
+                            <ul className="quiz-result-rubric">
+                              {question.rubric.map((criterion, index) => (
+                                <li key={`${question.question_id}-${index}`}>
+                                  {criterion.criterion}
+                                  {criterion.met === null ? " (not graded)" : criterion.met ? " (met)" : " (not met)"}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+
+                    {detail.questions.some((question) => question.question_type === "essay") && (
+                      <form className="quiz-results-grading" onSubmit={saveEssayGrades}>
+                        <h4>Essay rubric grading</h4>
+                        <p>
+                          Each rubric criterion is worth one point. Check each criterion met;
+                          unchecked criteria are scored as not met.
+                        </p>
+                        {detail.questions
+                          .filter((question) => question.question_type === "essay")
+                          .map((question) => (
+                            <fieldset key={question.question_id}>
+                              <legend>Question {question.question_id + 1}</legend>
+                              {question.rubric.map((criterion, index) => (
+                                <label key={`${question.question_id}-${index}`}>
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Question ${question.question_id + 1}: ${criterion.criterion}`}
+                                    checked={rubricScores[question.question_id]?.[index] === true}
+                                    onChange={(event) =>
+                                      setRubricScores((current) => ({
+                                        ...current,
+                                        [question.question_id]: current[question.question_id].map(
+                                          (met, rubricIndex) =>
+                                            rubricIndex === index
+                                              ? event.target.checked
+                                              : met,
+                                        ),
+                                      }))
+                                    }
+                                  />
+                                  {criterion.criterion}
+                                </label>
+                              ))}
+                            </fieldset>
+                          ))}
+                        {gradeError && <p className="quiz-form-message error" role="alert">{gradeError}</p>}
+                        {gradeMessage && <p className="quiz-form-message success" role="status">{gradeMessage}</p>}
+                        <button type="submit" className="primary-button" disabled={savingGrade}>
+                          {savingGrade ? "Saving grades..." : "Save essay grading"}
+                        </button>
+                      </form>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}
