@@ -1724,7 +1724,7 @@ export default function Classes() {
                 <table className="classes-table">
                   <thead>
                     <tr>
-                      {renderSortHeader("Level", "grade")}
+                      {renderSortHeader("Grade Level", "grade")}
                       {renderSortHeader("Section", "section")}
                       {renderSortHeader("School Year", "schoolYear")}
                       <th scope="col">Adviser</th>
