@@ -1,0 +1,40 @@
+name: Deploy AMA LMS
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ama-lms-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/ama_deploy
+          chmod 600 ~/.ssh/ama_deploy
+          printf '%s\n' '189.31.42.247 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ60Y4Hoy4a1bWADBdzQRAsBZkGpdERBdAJaNgLjDZZd' > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh -i ~/.ssh/ama_deploy -o IdentitiesOnly=yes "$VPS_USER@$VPS_HOST" 'set -e
+            cd /root/AMA
+            git fetch origin main
+            git reset --hard origin/main
+            cd backend
+            .venv/bin/pip install -r requirements.txt
+            cd ../frontend
+            npm ci
+            npm run build
+            systemctl restart ama-lms
+            systemctl is-active --quiet ama-lms
+            curl --fail --silent http://127.0.0.1:8000/docs > /dev/null
+            echo "AMA LMS deployment successful"'
