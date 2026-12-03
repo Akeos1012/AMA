@@ -16,7 +16,7 @@ from firebase_admin import auth as firebase_auth, firestore
 from google.cloud.firestore_v1 import SERVER_TIMESTAMP
 
 from app.api.auth import verify_firebase_token
-from app.ai.ollama_client import OllamaClient
+from app.ai.gemini_client import GeminiClient
 from app.models.generation import (
     GenerateQuizRequestBody,
     QuizDraft,
@@ -286,7 +286,7 @@ def delete_lesson(
 
 
 def get_quiz_orchestrator() -> QuizGenerationOrchestrator:
-    client = OllamaClient()
+    client = GeminiClient()
     service = QuizGenerationService(llm_client=client)
     validator = QuizValidator()
     return QuizGenerationOrchestrator(generation_service=service, validator=validator)

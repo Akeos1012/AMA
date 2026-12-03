@@ -4,3 +4,5 @@ firebase-admin
 uvicorn
 python-multipart>=0.0.20,<0.1
 pypdf>=6.0,<7
+google-genai
+python-dotenv
