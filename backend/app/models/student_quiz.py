@@ -68,6 +68,10 @@ class StudentQuizResponse(BaseModel):
     subject_id: NonEmptyText
     title: NonEmptyText
     description: str | None = None
+    student_instructions: str | None = None
+    time_limit_minutes: int | None = Field(default=None, ge=1)
+    passing_score_percentage: int = Field(default=70, ge=0, le=100)
+    time_remaining_seconds: int | None = Field(default=None, ge=0)
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
     grade_level: str | None = None
@@ -81,6 +85,9 @@ class StudentQuizListResponse(BaseModel):
     id: NonEmptyText
     title: NonEmptyText
     description: str | None = None
+    student_instructions: str | None = None
+    time_limit_minutes: int | None = Field(default=None, ge=1)
+    passing_score_percentage: int = Field(default=70, ge=0, le=100)
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
     grade_level: str | None = None

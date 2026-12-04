@@ -15,6 +15,7 @@ from app.models.generation import (
     GenerateQuizRequestBody,
     GeneratedQuiz,
     QuizDraft,
+    QuizDraftCreateRequest,
     QuizDraftUpdateRequest,
     PublishQuizRequest,
     QuizGenerationRequest,
@@ -104,6 +105,24 @@ def generate_quiz_for_lesson(
     body: GenerateQuizRequestBody,
     orchestrator: QuizGenerationOrchestrator,
 ) -> QuizDraft:
+    draft_ref = None
+    existing_draft = None
+    if body.draft_id:
+        draft_id = validate_document_id(body.draft_id, "quiz ID")
+        draft_ref = database.collection(QUIZ_COLLECTION).document(draft_id)
+        draft_snapshot = draft_ref.get()
+        if not draft_snapshot.exists:
+            raise HTTPException(status_code=404, detail="Quiz draft not found.")
+        existing_draft = draft_snapshot.to_dict() or {}
+        if (
+            existing_draft.get("teacher_id") != teacher_uid
+            or existing_draft.get("status") != "draft"
+            or existing_draft.get("lesson_id") != lesson_id
+            or existing_draft.get("class_id") != lesson_data.get("class_id")
+            or existing_draft.get("subject_id") != lesson_data.get("subject_id")
+        ):
+            raise HTTPException(status_code=404, detail="Quiz draft not found.")
+
     try:
         extracted_lesson = extract_lesson_text(lesson_data, lesson_id=lesson_id)
     except InsufficientLessonContentError as exc:
@@ -116,6 +135,7 @@ def generate_quiz_for_lesson(
         lesson_id=lesson_id,
         question_counts=body.question_counts,
         instructions=body.instructions,
+        difficulty=body.difficulty,
     )
 
     if body.max_attempts is not None:
@@ -168,27 +188,42 @@ def generate_quiz_for_lesson(
             detail=failure_detail,
         )
 
-    quiz_ref = database.collection(QUIZ_COLLECTION).document()
-    draft_record = {
-        "lesson_id": lesson_id,
-        "class_id": lesson_data.get("class_id"),
-        "subject_id": lesson_data.get("subject_id"),
-        "teacher_id": teacher_uid,
-        "title": result.quiz.title,
-        "description": None,
-        "opening_at": None,
-        "closing_at": None,
-        "status": "draft",
-        "questions": [question.model_dump() for question in result.quiz.questions],
-        "validation_report": result.validation_report.model_dump(),
-        "model_id": result.model or "qwen2.5:3b",
-        "created_at": SERVER_TIMESTAMP,
-        "updated_at": SERVER_TIMESTAMP,
-        "published_at": None,
-    }
-
     try:
-        quiz_ref.set(draft_record)
+        if draft_ref is None:
+            quiz_ref = database.collection(QUIZ_COLLECTION).document()
+            draft_record = {
+                "lesson_id": lesson_id,
+                "class_id": lesson_data.get("class_id"),
+                "subject_id": lesson_data.get("subject_id"),
+                "teacher_id": teacher_uid,
+                "title": result.quiz.title,
+                "description": None,
+                "student_instructions": None,
+                "time_limit_minutes": None,
+                "passing_score_percentage": 70,
+                "difficulty": body.difficulty,
+                "opening_at": None,
+                "closing_at": None,
+                "status": "draft",
+                "questions": [question.model_dump() for question in result.quiz.questions],
+                "validation_report": result.validation_report.model_dump(),
+                "model_id": result.model or "qwen2.5:3b",
+                "created_at": SERVER_TIMESTAMP,
+                "updated_at": SERVER_TIMESTAMP,
+                "published_at": None,
+            }
+            quiz_ref.set(draft_record)
+        else:
+            draft_ref.update(
+                {
+                    "questions": [question.model_dump() for question in result.quiz.questions],
+                    "validation_report": result.validation_report.model_dump(),
+                    "model_id": result.model or "qwen2.5:3b",
+                    "difficulty": body.difficulty,
+                    "updated_at": SERVER_TIMESTAMP,
+                }
+            )
+            quiz_ref = draft_ref
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -202,6 +237,56 @@ def generate_quiz_for_lesson(
             detail="Failed to retrieve saved quiz draft.",
         )
 
+    return quiz_draft_response(quiz_ref.id, saved_doc.to_dict() or {})
+
+
+def create_quiz_draft(
+    database: Any,
+    request: QuizDraftCreateRequest,
+    teacher_uid: str,
+) -> QuizDraft:
+    lesson_id = validate_document_id(request.lesson_id, "lesson ID")
+    _, lesson_data = lesson_snapshot(database, lesson_id)
+    if lesson_data.get("teacher_id") != teacher_uid:
+        raise HTTPException(status_code=404, detail="Lesson not found.")
+    require_teacher_lesson_access(database, teacher_uid, lesson_data)
+
+    quiz_ref = database.collection(QUIZ_COLLECTION).document()
+    draft_record = {
+        "lesson_id": lesson_id,
+        "class_id": lesson_data.get("class_id"),
+        "subject_id": lesson_data.get("subject_id"),
+        "teacher_id": teacher_uid,
+        "title": request.title,
+        "description": request.description,
+        "student_instructions": request.student_instructions,
+        "time_limit_minutes": request.time_limit_minutes,
+        "passing_score_percentage": request.passing_score_percentage,
+        "difficulty": "medium",
+        "opening_at": None,
+        "closing_at": None,
+        "status": "draft",
+        "questions": [],
+        "validation_report": None,
+        "model_id": None,
+        "created_at": SERVER_TIMESTAMP,
+        "updated_at": SERVER_TIMESTAMP,
+        "published_at": None,
+    }
+    try:
+        quiz_ref.set(draft_record)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save quiz setup.",
+        ) from exc
+
+    saved_doc = quiz_ref.get()
+    if not saved_doc.exists:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to retrieve saved quiz setup.",
+        )
     return quiz_draft_response(quiz_ref.id, saved_doc.to_dict() or {})
 
 
@@ -273,7 +358,17 @@ def update_quiz_draft(
         raise HTTPException(status_code=422, detail="Quiz title cannot be empty.")
 
     merged = dict(current)
-    for field in ("title", "description", "opening_at", "closing_at", "questions"):
+    for field in (
+        "title",
+        "description",
+        "student_instructions",
+        "time_limit_minutes",
+        "passing_score_percentage",
+        "difficulty",
+        "opening_at",
+        "closing_at",
+        "questions",
+    ):
         if field in update.model_fields_set:
             merged[field] = getattr(update, field)
 
@@ -295,35 +390,48 @@ def update_quiz_draft(
         ):
             raise HTTPException(status_code=404, detail="Quiz draft not found.")
         require_teacher_lesson_access(database, teacher_uid, lesson_data)
-        extracted_lesson = extract_lesson_text(
-            lesson_data, lesson_id=current["lesson_id"]
-        )
-        quiz = GeneratedQuiz(
-            title=merged["title"],
-            topic=lesson_data.get("topic", "Quiz"),
-            lesson_id=current["lesson_id"],
-            questions=merged["questions"],
-        )
-    except (InsufficientLessonContentError, KeyError, TypeError, ValidationError) as exc:
+    except (KeyError, TypeError, ValidationError) as exc:
         raise HTTPException(
             status_code=422,
             detail="Quiz draft contains invalid question or lesson data.",
         ) from exc
 
-    validation_report = QuizValidator().validate_quiz(quiz, extracted_lesson)
-    if not validation_report.is_valid or validation_report.status != "passed":
-        raise HTTPException(
-            status_code=422,
-            detail="Quiz draft failed grounding or correctness validation.",
-        )
+    validation_report = None
+    questions_to_save = merged["questions"]
+    if merged["questions"]:
+        try:
+            extracted_lesson = extract_lesson_text(
+                lesson_data, lesson_id=current["lesson_id"]
+            )
+            quiz = GeneratedQuiz(
+                title=merged["title"],
+                topic=lesson_data.get("topic", "Quiz"),
+                lesson_id=current["lesson_id"],
+                questions=merged["questions"],
+            )
+            questions_to_save = [
+                question.model_dump() for question in quiz.questions
+            ]
+        except (InsufficientLessonContentError, KeyError, TypeError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Quiz draft contains invalid question or lesson data.",
+            ) from exc
+        validation_report = QuizValidator().validate_quiz(quiz, extracted_lesson)
 
     changes = {
-        "title": quiz.title,
+        "title": merged["title"],
         "description": merged.get("description"),
+        "student_instructions": merged.get("student_instructions"),
+        "time_limit_minutes": merged.get("time_limit_minutes"),
+        "passing_score_percentage": merged.get("passing_score_percentage", 70),
+        "difficulty": merged.get("difficulty", "medium"),
         "opening_at": opening_at,
         "closing_at": closing_at,
-        "questions": [question.model_dump() for question in quiz.questions],
-        "validation_report": validation_report.model_dump(),
+        "questions": questions_to_save,
+        "validation_report": (
+            validation_report.model_dump() if validation_report is not None else None
+        ),
         "updated_at": SERVER_TIMESTAMP,
     }
     try:
@@ -363,6 +471,14 @@ def delete_quiz_draft(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only quiz drafts can be deleted.",
         )
+    _, lesson_data = lesson_snapshot(database, current.get("lesson_id", ""))
+    if (
+        lesson_data.get("teacher_id") != teacher_uid
+        or lesson_data.get("class_id") != current.get("class_id")
+        or lesson_data.get("subject_id") != current.get("subject_id")
+    ):
+        raise HTTPException(status_code=404, detail="Quiz draft not found.")
+    require_teacher_lesson_access(database, teacher_uid, lesson_data)
 
     try:
         quiz_ref.delete()
@@ -394,6 +510,11 @@ def publish_quiz(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only quiz drafts can be published.",
+        )
+    if not current.get("questions"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Add at least one question before publishing.",
         )
 
     if request.opening_at <= utc_now():

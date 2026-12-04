@@ -298,6 +298,63 @@ class StudentQuizApiTests(unittest.TestCase):
         self.assertNotIn("correct_answer", response.json()["questions"][0])
 
     @patch("app.services.student_quiz_service.utc_now")
+    def test_timed_quiz_exposes_safe_settings_and_decreasing_time(self, mock_now):
+        mock_now.return_value = NOW
+        self.database.documents["quizzes"]["quiz-published"].update(
+            {
+                "student_instructions": "Answer every question.",
+                "time_limit_minutes": 1,
+                "passing_score_percentage": 80,
+            }
+        )
+
+        first = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["student_instructions"], "Answer every question.")
+        self.assertEqual(first.json()["time_limit_minutes"], 1)
+        self.assertEqual(first.json()["passing_score_percentage"], 80)
+        self.assertEqual(first.json()["time_remaining_seconds"], 60)
+        self.assertNotIn("correct_answer", str(first.json()))
+
+        mock_now.return_value = NOW + timedelta(seconds=21)
+        subsequent = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.assertEqual(subsequent.status_code, 200)
+        self.assertEqual(subsequent.json()["time_remaining_seconds"], 39)
+
+    @patch("app.services.student_quiz_service.utc_now")
+    def test_submission_after_quiz_time_limit_is_rejected(self, mock_now):
+        mock_now.return_value = NOW
+        self.database.documents["quizzes"]["quiz-published"]["time_limit_minutes"] = 1
+        opened = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.assertEqual(opened.status_code, 200)
+
+        mock_now.return_value = NOW + timedelta(minutes=1, seconds=1)
+        response = self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers(),
+            json={
+                "answers": [
+                    {"question_id": 0, "answer": "Mitochondria"},
+                    {"question_id": 1, "answer": "ATP"},
+                ]
+            },
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("time limit has expired", response.json()["detail"])
+        self.assertEqual(self.database.documents.get("quiz_attempts", {}), {})
+
+    @patch("app.services.student_quiz_service.utc_now")
     def test_student_submission_is_one_time_and_marks_quiz_answered(self, mock_now):
         mock_now.return_value = NOW
         answers = {
@@ -495,7 +552,7 @@ class StudentQuizApiTests(unittest.TestCase):
         )
         self.assertEqual(student_quizzes.status_code, 200)
         self.assertNotIn("correct_answer", str(student_quizzes.json()))
-        self.assertNotIn("score", str(student_quizzes.json()))
+        self.assertNotIn("earned_points", str(student_quizzes.json()))
 
     def test_identification_uses_normalized_exact_answer_matching(self):
         self.database.documents["quizzes"]["quiz-published"]["questions"] = [

@@ -51,6 +51,7 @@ def build_quiz_prompt(
     user_prompt_parts = [
         f"LESSON TITLE: {lesson.title}",
         f"TOPIC: {lesson.topic}",
+        f"DIFFICULTY: {request.difficulty}",
         "",
         "--- START OF LESSON TEXT ---",
         lesson_body,

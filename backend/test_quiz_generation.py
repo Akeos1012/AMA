@@ -8,6 +8,7 @@ from app.models.generation import (
     GeneratedQuiz,
     IdentificationQuestion,
     MultipleChoiceQuestion,
+    OrchestrationResult,
     QuestionValidationReport,
     QuizDraft,
     QuizGenerationRequest,
@@ -1957,6 +1958,108 @@ class TestQuizGenerationAPI(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 401)
 
+    def test_teacher_can_create_quiz_setup_draft(self):
+        response = self.client.post(
+            "/quizzes",
+            headers={"Authorization": "Bearer teacher-1"},
+            json={
+                "lesson_id": "lesson-1",
+                "title": "Cell Energy Review",
+                "description": "Review cell energy concepts.",
+                "student_instructions": "Answer every question.",
+                "time_limit_minutes": 20,
+                "passing_score_percentage": 80,
+            },
+        )
+
+        self.assertEqual(response.status_code, 201)
+        saved = response.json()
+        self.assertEqual(saved["status"], "draft")
+        self.assertEqual(saved["questions"], [])
+        self.assertEqual(saved["student_instructions"], "Answer every question.")
+        self.assertEqual(saved["time_limit_minutes"], 20)
+        self.assertEqual(saved["passing_score_percentage"], 80)
+        self.assertEqual(saved["teacher_id"], "teacher-1")
+
+    def test_teacher_cannot_create_quiz_setup_for_another_teachers_lesson(self):
+        response = self.client.post(
+            "/quizzes",
+            headers={"Authorization": "Bearer teacher-1"},
+            json={"lesson_id": "lesson-other-teacher", "title": "Unauthorized"},
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.database.collection("quizzes").documents, {})
+
+    def test_generation_updates_the_existing_setup_draft(self):
+        setup_response = self.client.post(
+            "/quizzes",
+            headers={"Authorization": "Bearer teacher-1"},
+            json={
+                "lesson_id": "lesson-1",
+                "title": "Cell Energy Review",
+                "student_instructions": "Answer every question.",
+                "time_limit_minutes": 20,
+                "passing_score_percentage": 80,
+            },
+        )
+        self.assertEqual(setup_response.status_code, 201)
+        draft_id = setup_response.json()["id"]
+
+        question = MultipleChoiceQuestion(
+            prompt="Which organelle generates ATP?",
+            options=["Mitochondria", "Ribosome", "Nucleus", "Vacuole"],
+            correct_answer="Mitochondria",
+            explanation="Mitochondria generate ATP.",
+            evidence=SourceEvidence(
+                quote=(
+                    "Mitochondria are membrane-bound cell organelles that generate "
+                    "chemical energy in the form of adenosine triphosphate (ATP) "
+                    "for cellular processes."
+                ),
+                block_index=0,
+            ),
+        )
+        quiz = GeneratedQuiz(
+            title="Generated title",
+            topic="Cytology",
+            lesson_id="lesson-1",
+            questions=[question],
+        )
+        report = QuizValidationReport(
+            status="passed",
+            is_valid=True,
+            grounding_passed=True,
+            correctness_passed=True,
+        )
+        self.mock_orchestrator.orchestrate_generation.return_value = OrchestrationResult(
+            success=True,
+            quiz=quiz,
+            validation_report=report,
+            attempts=1,
+            model="test-model",
+        )
+
+        response = self.client.post(
+            "/lessons/lesson-1/generate-quiz",
+            headers={"Authorization": "Bearer teacher-1"},
+            json={
+                "question_counts": {"multiple_choice": 1},
+                "difficulty": "hard",
+                "draft_id": draft_id,
+            },
+        )
+
+        self.assertEqual(response.status_code, 201)
+        saved = response.json()
+        self.assertEqual(saved["id"], draft_id)
+        self.assertEqual(saved["title"], "Cell Energy Review")
+        self.assertEqual(saved["student_instructions"], "Answer every question.")
+        self.assertEqual(saved["time_limit_minutes"], 20)
+        self.assertEqual(saved["passing_score_percentage"], 80)
+        self.assertEqual(saved["difficulty"], "hard")
+        self.assertEqual(len(saved["questions"]), 1)
+
     def test_teacher_can_list_owned_drafts_with_answer_keys(self):
         self.seed_quiz()
         self.seed_quiz(
@@ -2347,6 +2450,20 @@ class TestQuizGenerationAPI(unittest.TestCase):
         self.assertEqual(res.status_code, 422)
         self.assertEqual(self.database.documents["quizzes"]["quiz-1"], before_invalid)
         self.assertEqual(before["status"], "draft")
+
+    def test_empty_setup_draft_cannot_be_published(self):
+        self.seed_quiz()
+        self.database.documents["quizzes"]["quiz-1"]["questions"] = []
+        before = dict(self.database.documents["quizzes"]["quiz-1"])
+
+        response = self.client.post(
+            "/quizzes/quiz-1/publish",
+            headers={"Authorization": "Bearer teacher-1"},
+            json=self.publish_payload(),
+        )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"], before)
 
     def test_failed_validation_does_not_publish_quiz(self):
         self.seed_quiz()

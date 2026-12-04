@@ -12,6 +12,7 @@ class QuizResultScore(BaseModel):
     percentage: float = Field(ge=0, le=100)
     is_final: bool
     pending_essay_count: int = Field(ge=0)
+    passed: bool | None = None
 
 
 class QuizStudentResultSummary(BaseModel):

@@ -68,6 +68,26 @@
   color: var(--color-muted);
 }
 
+.page-student-quizzes .student-quiz-settings {
+  margin-top: 6px;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.page-student-quizzes .student-quiz-instructions {
+  padding: 12px;
+  border-radius: 7px;
+  background: #fff8f8;
+  color: #5f0014;
+  line-height: 1.5;
+}
+
+.page-student-quizzes .student-quiz-timer {
+  color: var(--color-brand-dark);
+  font-size: 15px;
+  font-weight: 700;
+}
+
 .page-student-quizzes .student-quiz-availability {
   display: grid;
   gap: 6px;

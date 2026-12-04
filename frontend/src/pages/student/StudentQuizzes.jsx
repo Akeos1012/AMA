@@ -38,6 +38,13 @@ function formatAvailability(value) {
   }).format(date);
 }
 
+function formatRemainingTime(value) {
+  if (!Number.isInteger(value) || value < 0) return "";
+  const minutes = Math.floor(value / 60);
+  const seconds = value % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
 function QuizAvailability({ openingAt, closingAt }) {
   const opening = formatAvailability(openingAt);
   const closing = formatAvailability(closingAt);
@@ -75,6 +82,19 @@ export default function StudentQuizzes() {
   const [quizError, setQuizError] = useState("");
   const [isLoadingQuiz, setIsLoadingQuiz] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [remainingSeconds, setRemainingSeconds] = useState(null);
+
+  useEffect(() => {
+    if (!selectedQuiz || !Number.isInteger(remainingSeconds) || remainingSeconds <= 0) {
+      return undefined;
+    }
+    const timerId = window.setInterval(() => {
+      setRemainingSeconds((remaining) =>
+        Number.isInteger(remaining) && remaining > 0 ? remaining - 1 : 0,
+      );
+    }, 1000);
+    return () => window.clearInterval(timerId);
+  }, [selectedQuiz]);
 
   useEffect(() => {
     let isMounted = true;
@@ -144,6 +164,7 @@ export default function StudentQuizzes() {
       );
       const data = await parseResponse(response);
       setSelectedQuiz(data);
+      setRemainingSeconds(data.time_remaining_seconds ?? null);
       setAnswers(Object.fromEntries(data.questions.map((question) => [question.id, ""])));
     } catch (loadError) {
       console.error("Could not open student quiz:", loadError);
@@ -156,6 +177,10 @@ export default function StudentQuizzes() {
   const submitQuiz = async (event) => {
     event.preventDefault();
     if (!activeUser || !selectedQuiz || isSubmitting) return;
+    if (remainingSeconds === 0) {
+      setQuizError("The quiz time limit has expired.");
+      return;
+    }
 
     const incomplete = selectedQuiz.questions.some((question) => {
       const answer = answers[question.id];
@@ -188,6 +213,7 @@ export default function StudentQuizzes() {
       );
       await parseResponse(response);
       setSelectedQuiz(null);
+      setRemainingSeconds(null);
       setAnswers({});
       setRetryCount((count) => count + 1);
     } catch (submitError) {
@@ -244,6 +270,16 @@ export default function StudentQuizzes() {
                     No description provided.
                   </p>
                 )}
+                {quiz.time_limit_minutes && (
+                  <p className="student-quiz-settings">
+                    Time limit: {quiz.time_limit_minutes} minutes
+                  </p>
+                )}
+                {typeof quiz.passing_score_percentage === "number" && (
+                  <p className="student-quiz-settings">
+                    Passing score: {quiz.passing_score_percentage}%
+                  </p>
+                )}
                 <QuizAvailability
                   openingAt={quiz.opening_at}
                   closingAt={quiz.closing_at}
@@ -278,6 +314,27 @@ export default function StudentQuizzes() {
             <header>
               <h4 id="student-quiz-taking-title">{selectedQuiz.title}</h4>
               <p>Submit once before the closing time. Answers cannot be changed after submission.</p>
+              {Number.isInteger(remainingSeconds) && (
+                <p className="student-quiz-timer" role="timer" aria-live="off">
+                  Time remaining: {formatRemainingTime(remainingSeconds)}
+                </p>
+              )}
+              {remainingSeconds === 0 && (
+                <p className="student-quizzes-state" role="alert">
+                  The quiz time limit has expired. Your answers can no longer be submitted.
+                </p>
+              )}
+              {selectedQuiz.student_instructions && (
+                <p className="student-quiz-instructions">
+                  <strong>Instructions:</strong> {selectedQuiz.student_instructions}
+                </p>
+              )}
+              <p className="student-quiz-settings">
+                {selectedQuiz.time_limit_minutes
+                  ? `Time limit: ${selectedQuiz.time_limit_minutes} minutes`
+                  : "No time limit"}
+                {" · "}Passing score: {selectedQuiz.passing_score_percentage ?? 70}%
+              </p>
             </header>
             <form onSubmit={submitQuiz}>
               {selectedQuiz.questions.map((question, index) => (
@@ -334,8 +391,16 @@ export default function StudentQuizzes() {
                 </fieldset>
               ))}
               <div className="student-quiz-actions">
-                <button type="submit" className="primary-button" disabled={isSubmitting}>
-                  {isSubmitting ? "Submitting..." : "Submit Quiz"}
+                <button
+                  type="submit"
+                  className="primary-button"
+                  disabled={isSubmitting || remainingSeconds === 0}
+                >
+                  {remainingSeconds === 0
+                    ? "Time expired"
+                    : isSubmitting
+                      ? "Submitting..."
+                      : "Submit Quiz"}
                 </button>
                 <button
                   type="button"

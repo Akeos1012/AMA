@@ -308,12 +308,21 @@ def _score_attempt(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Stored quiz result data is invalid.",
         )
+    percentage = round(earned_points / possible_points * 100, 2)
+    is_final = pending_essay_count == 0
+    passing_score = quiz.get("passing_score_percentage", 70)
+    if type(passing_score) is not int or not 0 <= passing_score <= 100:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Stored quiz settings are invalid.",
+        )
     score = QuizResultScore(
         earned_points=float(earned_points),
         possible_points=float(possible_points),
-        percentage=round(earned_points / possible_points * 100, 2),
-        is_final=pending_essay_count == 0,
+        percentage=percentage,
+        is_final=is_final,
         pending_essay_count=pending_essay_count,
+        passed=percentage >= passing_score if is_final else None,
     )
     summary = QuizStudentResultSummary(
         student_uid=student_uid,

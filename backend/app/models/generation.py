@@ -17,6 +17,7 @@ NonEmptyText = Annotated[
 ]
 
 QuestionType = Literal["multiple_choice", "true_false", "identification", "essay"]
+QuizDifficulty = Literal["easy", "medium", "hard"]
 QUESTION_TYPES: tuple[QuestionType, ...] = (
     "multiple_choice",
     "true_false",
@@ -120,6 +121,7 @@ class QuizGenerationRequest(BaseModel):
     lesson_id: NonEmptyText
     question_counts: dict[QuestionType, int]
     instructions: str | None = None
+    difficulty: QuizDifficulty = "medium"
 
     @field_validator("question_counts")
     @classmethod
@@ -147,6 +149,8 @@ class GenerateQuizRequestBody(BaseModel):
 
     question_counts: dict[QuestionType, int]
     instructions: str | None = None
+    difficulty: QuizDifficulty = "medium"
+    draft_id: NonEmptyText | None = None
     max_attempts: int | None = Field(default=2, ge=1, le=5)
 
     @field_validator("question_counts")
@@ -227,12 +231,16 @@ class QuizDraft(BaseModel):
     teacher_id: NonEmptyText
     title: NonEmptyText
     description: str | None = None
+    student_instructions: str | None = None
+    time_limit_minutes: int | None = Field(default=None, ge=1)
+    passing_score_percentage: int = Field(default=70, ge=0, le=100)
+    difficulty: QuizDifficulty = "medium"
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
     status: QuizDraftStatus = "draft"
-    questions: list[GeneratedQuestion] = Field(min_length=1)
-    validation_report: QuizValidationReport
-    model_id: NonEmptyText
+    questions: list[GeneratedQuestion] = Field(default_factory=list)
+    validation_report: QuizValidationReport | None = None
+    model_id: NonEmptyText | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
     published_at: AwareDatetime | None = None
@@ -250,9 +258,13 @@ class QuizDraftUpdateRequest(BaseModel):
 
     title: NonEmptyText | None = None
     description: str | None = None
+    student_instructions: str | None = None
+    time_limit_minutes: int | None = Field(default=None, ge=1)
+    passing_score_percentage: int | None = Field(default=None, ge=0, le=100)
+    difficulty: QuizDifficulty | None = None
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
-    questions: list[GeneratedQuestion] | None = Field(default=None, min_length=1)
+    questions: list[GeneratedQuestion] | None = None
 
     @field_validator("opening_at", "closing_at", mode="before")
     @classmethod
@@ -271,6 +283,17 @@ class QuizDraftUpdateRequest(BaseModel):
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise ValueError("Datetime must include a timezone offset.")
         return parsed
+
+
+class QuizDraftCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    lesson_id: NonEmptyText
+    title: NonEmptyText
+    description: str | None = None
+    student_instructions: str | None = None
+    time_limit_minutes: int | None = Field(default=None, ge=1)
+    passing_score_percentage: int = Field(default=70, ge=0, le=100)
 
 
 class PublishQuizRequest(BaseModel):
@@ -337,7 +360,7 @@ class OrchestrationResult(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Ollama structured-output JSON schema
+# Structured-output JSON schema shared by quiz-generation providers.
 # ---------------------------------------------------------------------------
 
 _EVIDENCE_SCHEMA: dict = {
@@ -422,7 +445,7 @@ def build_quiz_response_schema(
     question_counts: dict[QuestionType, int],
 ) -> dict:
     """
-    Returns a JSON schema dict suitable for Ollama's ``format`` parameter.
+    Returns the JSON schema passed to the configured structured-output provider.
 
     The schema describes the quiz response envelope (``title``, ``topic``,
     ``questions``) and gives each question type its own array with an exact
@@ -430,10 +453,9 @@ def build_quiz_response_schema(
     field restricted to its array's type and an ``evidence_id`` selected from
     the lesson passages shown in the prompt.
 
-    Ollama does not support JSON Schema ``$ref``/``$defs``, so all types are
-    inlined. Optional question fields (``accepted_alternatives`` and
-    ``sample_solution``) are intentionally left non-required so valid outputs
-    are not rejected.
+    Question types are inlined, and optional question fields
+    (``accepted_alternatives`` and ``sample_solution``) are intentionally left
+    non-required so valid outputs are not rejected.
     """
     question_schemas = {
         "multiple_choice": _MC_QUESTION_SCHEMA,

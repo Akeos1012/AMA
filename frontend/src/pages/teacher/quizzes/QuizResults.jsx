@@ -22,9 +22,15 @@ function correctnessLabel(value) {
 function scoreLabel(score) {
   if (!score) return "Not submitted";
   const points = `${score.earned_points} / ${score.possible_points} points`;
-  return score.is_final
-    ? `${points} (${score.percentage}%)`
-    : `${points} — provisional; ${score.pending_essay_count} essay question(s) pending`;
+  if (!score.is_final) {
+    return `${points} — provisional; ${score.pending_essay_count} essay question(s) pending`;
+  }
+  const result = typeof score.passed !== "boolean"
+    ? ""
+    : score.passed
+      ? " — Passed"
+      : " — Below passing score";
+  return `${points} (${score.percentage}%)${result}`;
 }
 
 async function responseError(response, fallback) {
@@ -195,6 +201,12 @@ export default function QuizResults({ quiz, user, onBack }) {
           <p>
             Target: {quiz.published_grade_level || "Unknown"} —{" "}
             {quiz.published_section || "Unknown"}
+          </p>
+          <p>
+            {quiz.time_limit_minutes
+              ? `Time limit: ${quiz.time_limit_minutes} minutes`
+              : "No time limit"}
+            {" · "}Passing score: {quiz.passing_score_percentage ?? 70}%
           </p>
         </div>
         <button

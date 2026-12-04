@@ -20,6 +20,7 @@ from app.ai.gemini_client import GeminiClient
 from app.models.generation import (
     GenerateQuizRequestBody,
     QuizDraft,
+    QuizDraftCreateRequest,
     QuizDraftUpdateRequest,
     PublishQuizRequest,
 )
@@ -63,6 +64,7 @@ from app.services.quiz_generation_service import (
     QuizGenerationService,
 )
 from app.services.lesson_quiz_service import (
+    create_quiz_draft as create_quiz_draft_service,
     delete_quiz_draft as delete_quiz_draft_service,
     generate_quiz_for_lesson as generate_quiz_for_lesson_service,
     list_quiz_drafts as list_quiz_drafts_service,
@@ -320,6 +322,21 @@ def generate_quiz_for_lesson(
         body=body,
         orchestrator=orchestrator,
     )
+
+
+@router.post(
+    "/quizzes",
+    response_model=QuizDraft,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_quiz_draft(
+    body: QuizDraftCreateRequest,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+) -> QuizDraft:
+    teacher_uid = require_role(decoded_token, "teacher")
+    database = get_database()
+    validate_active_account(database, teacher_uid, "teacher")
+    return create_quiz_draft_service(database, body, teacher_uid)
 
 
 @router.get("/quizzes", response_model=list[QuizDraft])

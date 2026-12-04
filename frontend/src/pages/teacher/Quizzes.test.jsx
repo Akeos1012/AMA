@@ -31,6 +31,16 @@ const lesson = {
   title: "Cell Energy",
   topic: "ATP",
   status: "draft",
+  class_id: "class-1",
+  subject_id: "subject-1",
+  content: {
+    schema_version: 1,
+    blocks: [
+      { type: "paragraph", text: "ATP stores usable energy for cell processes." },
+      { type: "paragraph", text: "ATP transfers energy between cellular processes." },
+      { type: "paragraph", text: "ATP stores usable energy." },
+    ],
+  },
 };
 
 const draft = {
@@ -40,6 +50,11 @@ const draft = {
   subject_id: "subject-1",
   teacher_id: "teacher-1",
   title: "Cell Energy Review",
+  description: "Review cell energy concepts.",
+  student_instructions: "Answer every question.",
+  time_limit_minutes: 20,
+  passing_score_percentage: 70,
+  difficulty: "medium",
   status: "draft",
   model_id: "test-model",
   created_at: "2026-01-01T00:00:00Z",
@@ -105,6 +120,13 @@ const draft = {
       },
     ],
   },
+};
+
+const setupDraft = {
+  ...draft,
+  questions: [],
+  validation_report: null,
+  model_id: null,
 };
 
 function response(status, data) {
@@ -179,6 +201,9 @@ function configureRequests({
           : draftList || response(200, currentDrafts);
       return Promise.resolve(currentResponse);
     }
+    if (endpoint === "/api/quizzes" && options.method === "POST") {
+      return Promise.resolve(response(201, setupDraft));
+    }
     if (options.method === "DELETE" && endpoint.startsWith("/api/quizzes/")) {
       const currentRemove = typeof remove === "function" ? remove() : remove;
       return Promise.resolve(currentRemove).then((result) => {
@@ -204,16 +229,27 @@ function configureRequests({
 
 async function openTeacherPage() {
   render(<TeacherQuizzes />);
-  await screen.findByRole("combobox", { name: "Lesson" });
+  await screen.findByRole("combobox", { name: "Subject" });
+  await screen.findByRole("option", { name: "Biology" });
+}
+
+async function setupQuiz(user = userEvent.setup()) {
+  await openTeacherPage();
+  await user.type(screen.getByRole("textbox", { name: "Quiz name" }), "Cell Energy Review");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Subject" }), "subject-1");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Lesson" }), lesson.id);
+  await user.click(screen.getByRole("button", { name: "Save and Continue" }));
+  await screen.findByRole("button", { name: "Generate Questions" });
+  return user;
 }
 
 async function requestDraft() {
-  const user = userEvent.setup();
-  await openTeacherPage();
-  await user.selectOptions(screen.getByRole("combobox", { name: "Lesson" }), lesson.id);
+  const user = await setupQuiz();
   await user.clear(screen.getByRole("spinbutton", { name: "Multiple-choice count" }));
   await user.type(screen.getByRole("spinbutton", { name: "Multiple-choice count" }), "1");
-  await user.click(screen.getByRole("button", { name: "Generate quiz draft" }));
+  await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+  const continueButton = await screen.findByRole("button", { name: "Continue to Quiz Draft" });
+  if (!continueButton.disabled) await user.click(continueButton);
   return user;
 }
 
@@ -234,7 +270,7 @@ describe("teacher quiz review", () => {
     mocks.user = null;
     render(<TeacherQuizzes />);
     expect(await screen.findByText("Sign in to access teacher quiz generation.")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Generate quiz draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Generate Questions" })).toBeNull();
 
     cleanup();
     mocks.user = { uid: "student-1" };
@@ -243,7 +279,7 @@ describe("teacher quiz review", () => {
     expect(
       await screen.findByText("Teacher access is required to generate and review quizzes."),
     ).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Generate quiz draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Generate Questions" })).toBeNull();
     expect(mocks.authenticatedFetch).not.toHaveBeenCalled();
   });
 
@@ -658,6 +694,21 @@ describe("teacher quiz review", () => {
           resolveDraftList = resolve;
         });
       }
+      if (endpoint === "/api/teacher/classes?include_students=false") {
+        return Promise.resolve(
+          response(200, [
+            {
+              id: "class-1",
+              grade_level: "Grade 1",
+              section: "A",
+              assigned_subjects: [{ id: "subject-1", name: "Biology" }],
+            },
+          ]),
+        );
+      }
+      if (endpoint === "/api/quizzes/published") {
+        return Promise.resolve(response(200, []));
+      }
       return Promise.resolve(response(200, [lesson]));
     });
 
@@ -685,19 +736,15 @@ describe("teacher quiz review", () => {
   });
 
   it("validates the requested question counts before making a request", async () => {
-    const user = userEvent.setup();
-    await openTeacherPage();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Lesson" }), lesson.id);
-    await user.click(screen.getByRole("button", { name: "Generate quiz draft" }));
+    const user = await setupQuiz();
+    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
 
     expect(
       screen.getByText("Request at least one question across all types."),
     ).toBeTruthy();
     expect(
-      mocks.authenticatedFetch.mock.calls.filter(
-        (call) => call[1] === "/api/lessons" || call[1] === "/api/quizzes",
-      ),
-    ).toHaveLength(2);
+      mocks.authenticatedFetch.mock.calls.some((call) => call[1].endsWith("/generate-quiz")),
+    ).toBe(false);
   });
 
   it("uses the authenticated teacher and the lesson generation endpoint", async () => {
@@ -720,6 +767,8 @@ describe("teacher quiz review", () => {
         essay: 0,
       },
       instructions: null,
+      difficulty: "medium",
+      draft_id: "quiz-1",
     });
     expect(user).toBeTruthy();
   });
@@ -731,11 +780,9 @@ describe("teacher quiz review", () => {
         resolveGeneration = resolve;
       }),
     });
-    const user = userEvent.setup();
-    await openTeacherPage();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Lesson" }), lesson.id);
+    const user = await setupQuiz();
     await user.type(screen.getByRole("spinbutton", { name: "Multiple-choice count" }), "1");
-    const button = screen.getByRole("button", { name: "Generate quiz draft" });
+    const button = screen.getByRole("button", { name: "Generate Questions" });
     await user.click(button);
     expect(await screen.findByText(/Generating and validating questions/)).toBeTruthy();
     await user.click(button);
@@ -746,7 +793,7 @@ describe("teacher quiz review", () => {
     ).toHaveLength(1);
 
     resolveGeneration(response(201, draft));
-    await screen.findByText("Cell Energy Review");
+    await screen.findByRole("button", { name: "Continue to Quiz Draft" });
   });
 
   it("shows field-level API validation errors", async () => {
@@ -813,11 +860,8 @@ describe("teacher quiz review", () => {
     ).toBeTruthy();
     expect(screen.getAllByText("ATP stores usable energy.").length).toBeGreaterThan(0);
     expect(
-      screen.getAllByText(
-        (_, element) =>
-          element.tagName === "P" && element.textContent.includes("content block 2"),
-      ).length,
-    ).toBeGreaterThan(0);
+      screen.getByRole("combobox", { name: "Question 3 evidence block" }).value,
+    ).toBe("2");
     expect(
       screen.getByRole("textbox", { name: "Question 3 accepted alternatives" }).value,
     ).toBe("adenosine triphosphate");
@@ -843,10 +887,8 @@ describe("teacher quiz review", () => {
     expect(
       screen.getByText(/Review every question before using it with students/),
     ).toBeTruthy();
-    expect(mocks.authenticatedFetch.mock.calls).toHaveLength(6);
-    expect(mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "PATCH")).toBe(
-      false,
-    );
+    await screen.findByText("Draft changes saved.");
+    expect(mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "PATCH")).toBe(true);
     expect(mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "PUT")).toBe(
       false,
     );
@@ -964,6 +1006,9 @@ describe("teacher quiz review", () => {
     });
 
     const user = await requestDraft();
+    const draftListCallsBeforeSave = mocks.authenticatedFetch.mock.calls.filter(
+      (call) => call[1] === "/api/quizzes",
+    ).length;
     await user.click(await screen.findByRole("button", { name: "Save Draft" }));
 
     const savedDraftTitle = await screen.findByRole("heading", {
@@ -973,7 +1018,7 @@ describe("teacher quiz review", () => {
     expect(savedDraftTitle).toBeTruthy();
     expect(
       mocks.authenticatedFetch.mock.calls.filter((call) => call[1] === "/api/quizzes"),
-    ).toHaveLength(3);
+    ).toHaveLength(draftListCallsBeforeSave + 1);
   });
 
   it("preserves local edits and displays error message when save fails", async () => {

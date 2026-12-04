@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Any
 
@@ -25,6 +25,7 @@ from app.validation.lesson_validation import validate_document_id
 QUIZ_COLLECTION = "quizzes"
 MEMBERSHIP_COLLECTION = "class_memberships"
 ATTEMPT_COLLECTION = "quiz_attempts"
+ATTEMPT_START_COLLECTION = "quiz_attempt_starts"
 
 
 def utc_now() -> datetime:
@@ -80,6 +81,60 @@ def _attempt_reference(database: Any, quiz_id: str, student_uid: str):
     return database.collection(ATTEMPT_COLLECTION).document(attempt_id)
 
 
+def _attempt_start_reference(database: Any, quiz_id: str, student_uid: str):
+    start_id = sha256(f"{quiz_id}:{student_uid}".encode("utf-8")).hexdigest()
+    return database.collection(ATTEMPT_START_COLLECTION).document(start_id)
+
+
+def _time_remaining_seconds(
+    database: Any,
+    quiz_id: str,
+    student_uid: str,
+    quiz_data: dict[str, Any],
+    *,
+    start_if_missing: bool,
+) -> int | None:
+    limit = quiz_data.get("time_limit_minutes")
+    if limit is None:
+        return None
+    if type(limit) is not int or limit < 1:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Stored quiz settings are invalid.",
+        )
+
+    start_ref = _attempt_start_reference(database, quiz_id, student_uid)
+    snapshot = start_ref.get()
+    if not snapshot.exists and start_if_missing:
+        try:
+            start_ref.create(
+                {
+                    "quiz_id": quiz_id,
+                    "student_uid": student_uid,
+                    "started_at": utc_now(),
+                }
+            )
+        except AlreadyExists:
+            pass
+        snapshot = start_ref.get()
+    if not snapshot.exists:
+        return None
+
+    start_data = snapshot.to_dict() or {}
+    started_at = start_data.get("started_at")
+    if (
+        not isinstance(started_at, datetime)
+        or started_at.tzinfo is None
+        or started_at.utcoffset() is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Stored quiz attempt data is invalid.",
+        )
+    remaining = (started_at + timedelta(minutes=limit) - utc_now()).total_seconds()
+    return max(0, int(remaining + 0.999))
+
+
 def _student_can_access_quiz(
     database: Any,
     student_uid: str,
@@ -120,13 +175,21 @@ def _student_question(question: dict[str, Any], question_index: int) -> dict[str
     return safe_question
 
 
-def student_quiz_response(quiz_id: str, data: dict[str, Any]) -> StudentQuizResponse:
+def student_quiz_response(
+    quiz_id: str,
+    data: dict[str, Any],
+    time_remaining_seconds: int | None = None,
+) -> StudentQuizResponse:
     response_data = {
         "id": quiz_id,
         "lesson_id": data.get("lesson_id"),
         "subject_id": data.get("subject_id"),
         "title": data.get("published_title") or data.get("title"),
         "description": data.get("published_description", data.get("description")),
+        "student_instructions": data.get("student_instructions"),
+        "time_limit_minutes": data.get("time_limit_minutes"),
+        "passing_score_percentage": data.get("passing_score_percentage", 70),
+        "time_remaining_seconds": time_remaining_seconds,
         "opening_at": (
             aware_datetime(data["opening_at"], "opening_at")
             if data.get("opening_at") is not None
@@ -187,6 +250,9 @@ def list_student_quizzes(
                     "published_description",
                     data.get("description"),
                 ),
+                "student_instructions": data.get("student_instructions"),
+                "time_limit_minutes": data.get("time_limit_minutes"),
+                "passing_score_percentage": data.get("passing_score_percentage", 70),
                 "opening_at": (
                     aware_datetime(data["opening_at"], "opening_at")
                     if data.get("opening_at") is not None
@@ -229,7 +295,16 @@ def get_student_quiz(
         or _attempt_reference(database, quiz_id, student_uid).get().exists
     ):
         raise HTTPException(status_code=404, detail="Quiz not found.")
-    return student_quiz_response(quiz_id, data)
+    remaining = _time_remaining_seconds(
+        database,
+        quiz_id,
+        student_uid,
+        data,
+        start_if_missing=True,
+    )
+    if remaining == 0:
+        raise HTTPException(status_code=409, detail="The quiz time limit has expired.")
+    return student_quiz_response(quiz_id, data, remaining)
 
 
 def submit_student_quiz(
@@ -248,6 +323,17 @@ def submit_student_quiz(
         or _availability_status(data, utc_now(), answered=False) != "open"
     ):
         raise HTTPException(status_code=404, detail="Quiz not found.")
+    remaining = _time_remaining_seconds(
+        database,
+        quiz_id,
+        student_uid,
+        data,
+        start_if_missing=False,
+    )
+    if data.get("time_limit_minutes") is not None and remaining is None:
+        raise HTTPException(status_code=409, detail="Open the quiz before submitting answers.")
+    if remaining == 0:
+        raise HTTPException(status_code=409, detail="The quiz time limit has expired.")
 
     questions = data.get("questions")
     if not isinstance(questions, list) or len(submission.answers) != len(questions):
