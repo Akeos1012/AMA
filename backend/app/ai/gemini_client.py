@@ -24,7 +24,7 @@ DEFAULT_LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT_SECONDS", "120.0"))
 
 
 class GeminiClient(BaseLLMClient):
-    """Google Gemini adapter with structured JSON generation."""
+    """Google Gemini adapter for structured JSON generation."""
 
     def __init__(
         self,
@@ -96,7 +96,7 @@ class GeminiClient(BaseLLMClient):
                     config=config,
                 )
 
-                raw_text = response.text
+                raw_text = getattr(response, "text", None)
 
                 if not isinstance(raw_text, str) or not raw_text.strip():
                     raise LLMMalformedResponseError(
@@ -110,10 +110,10 @@ class GeminiClient(BaseLLMClient):
                     parsed_json = json.loads(cleaned_text)
                 except json.JSONDecodeError as exc:
                     raise LLMMalformedResponseError(
-                        f"Failed to decode Gemini JSON output: {exc}.",
+                        "Gemini returned malformed JSON.",
                         details={
-                            "raw_text": cleaned_text[:300],
                             "error": str(exc),
+                            "model": self.model,
                         },
                     ) from exc
 
@@ -123,19 +123,19 @@ class GeminiClient(BaseLLMClient):
                         details={"model": self.model},
                     )
 
-                usage = response.usage_metadata
+                usage = getattr(response, "usage_metadata", None)
                 duration_ms = (time.perf_counter() - started_at) * 1000
 
                 return LLMResponse(
                     raw_text=raw_text,
                     parsed_json=parsed_json,
-                    model=str(response.model_version or self.model),
-                    duration_ms=duration_ms,
-                    prompt_tokens=(
-                        usage.prompt_token_count if usage else None
+                    model=str(
+                        getattr(response, "model_version", None) or self.model
                     ),
-                    completion_tokens=(
-                        usage.candidates_token_count if usage else None
+                    duration_ms=duration_ms,
+                    prompt_tokens=getattr(usage, "prompt_token_count", None),
+                    completion_tokens=getattr(
+                        usage, "candidates_token_count", None
                     ),
                 )
 
@@ -161,7 +161,7 @@ class GeminiClient(BaseLLMClient):
                 )
 
                 last_error = LLMProviderError(
-                    f"Gemini API error (HTTP {code}): {exc.message}",
+                    f"Gemini API request failed with status {code}.",
                     details=details,
                     retryable=retryable,
                 )
@@ -179,23 +179,24 @@ class GeminiClient(BaseLLMClient):
                     "model": self.model,
                     "attempt": attempt,
                 }
+                normalized_error_name = error_name.casefold()
 
-                if "Timeout" in error_name:
+                if "timeout" in normalized_error_name:
                     last_error = LLMTimeoutError(
                         f"Gemini request timed out after {self.timeout_seconds}s.",
                         details=details,
                     )
                 elif any(
-                    name in error_name
-                    for name in ("Connect", "Network", "Transport")
+                    name in normalized_error_name
+                    for name in ("connect", "connection", "network", "transport")
                 ):
                     last_error = LLMConnectionError(
-                        f"Could not connect to the Gemini API: {exc}",
+                        "Could not connect to the Gemini API.",
                         details=details,
                     )
                 else:
                     raise LLMProviderError(
-                        f"Gemini generation failed: {exc}",
+                        "Gemini generation failed due to a provider error.",
                         details=details,
                     ) from exc
 
