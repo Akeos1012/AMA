@@ -34,6 +34,8 @@ jobs:
             cd ../frontend
             npm ci
             npm run build
+            cp -a dist/. /var/www/ama-lms/
+            chown -R www-data:www-data /var/www/ama-lms
             systemctl restart ama-lms
             systemctl is-active --quiet ama-lms
             curl --fail --silent http://127.0.0.1:8000/docs > /dev/null
