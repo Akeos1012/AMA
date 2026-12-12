@@ -3,7 +3,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException, status
-from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+from firebase_admin import firestore
+from google.cloud.firestore_v1 import FieldFilter, SERVER_TIMESTAMP
 from pydantic import ValidationError
 
 from app.ai.client import LLMProviderError
@@ -37,6 +38,9 @@ from app.validation.quiz_validator import QuizValidator
 logger = logging.getLogger("app.api.lessons")
 
 QUIZ_COLLECTION = "quizzes"
+ATTEMPT_COLLECTION = "quiz_attempts"
+ATTEMPT_DRAFT_COLLECTION = "quiz_attempt_drafts"
+REALTIME_LOCK_COLLECTION = "realtime_quiz_locks"
 
 
 def utc_now() -> datetime:
@@ -62,6 +66,25 @@ def _publication_status(data: dict[str, Any], current_time: datetime) -> str:
     if current_time >= closing_at:
         return "closed"
     return "open"
+
+
+def _quiz_is_open(data: dict[str, Any], current_time: datetime) -> bool:
+    opening_at = data.get("opening_at")
+    closing_at = data.get("closing_at")
+    for value in (opening_at, closing_at):
+        if value is not None and (
+            not isinstance(value, datetime)
+            or value.tzinfo is None
+            or value.utcoffset() is None
+        ):
+            return False
+    if opening_at is not None and closing_at is not None and opening_at >= closing_at:
+        return False
+    if opening_at is not None and current_time < opening_at:
+        return False
+    if closing_at is not None and current_time >= closing_at:
+        return False
+    return True
 
 
 def quiz_draft_response(quiz_id: str, data: dict[str, Any]) -> QuizDraft:
@@ -122,6 +145,24 @@ def generate_quiz_for_lesson(
             or existing_draft.get("subject_id") != lesson_data.get("subject_id")
         ):
             raise HTTPException(status_code=404, detail="Quiz draft not found.")
+        realtime_lock = (
+            database.collection(REALTIME_LOCK_COLLECTION)
+            .document(draft_id)
+            .get()
+        )
+        if (realtime_lock.to_dict() or {}).get("active_session_id"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A quiz with an active realtime session cannot be regenerated.",
+            )
+        if (
+            existing_draft.get("delivery_mode", "assignment") == "realtime"
+            and body.question_counts.get("essay", 0) > 0
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Realtime quizzes cannot include essay questions.",
+            )
 
     try:
         extracted_lesson = extract_lesson_text(lesson_data, lesson_id=lesson_id)
@@ -199,9 +240,21 @@ def generate_quiz_for_lesson(
                 "title": result.quiz.title,
                 "description": None,
                 "student_instructions": None,
+                "delivery_mode": "assignment",
                 "time_limit_minutes": None,
                 "passing_score_percentage": 70,
+                "max_attempts": 1,
                 "difficulty": body.difficulty,
+                "results_released": False,
+                "answer_key_released": False,
+                "question_timer_seconds": 20,
+                "max_participants": None,
+                "randomize_questions": False,
+                "randomize_answers": False,
+                "display_leaderboard": False,
+                "show_correct_answers": False,
+                "allow_late_joining": False,
+                "auto_advance": False,
                 "opening_at": None,
                 "closing_at": None,
                 "status": "draft",
@@ -260,9 +313,21 @@ def create_quiz_draft(
         "title": request.title,
         "description": request.description,
         "student_instructions": request.student_instructions,
+        "delivery_mode": request.delivery_mode,
         "time_limit_minutes": request.time_limit_minutes,
         "passing_score_percentage": request.passing_score_percentage,
+        "max_attempts": request.max_attempts,
+        "question_timer_seconds": request.question_timer_seconds,
+        "max_participants": request.max_participants,
+        "randomize_questions": request.randomize_questions,
+        "randomize_answers": request.randomize_answers,
+        "display_leaderboard": request.display_leaderboard,
+        "show_correct_answers": request.show_correct_answers,
+        "allow_late_joining": request.allow_late_joining,
+        "auto_advance": request.auto_advance,
         "difficulty": "medium",
+        "results_released": False,
+        "answer_key_released": False,
         "opening_at": None,
         "closing_at": None,
         "status": "draft",
@@ -296,8 +361,8 @@ def list_quiz_drafts(
 ) -> list[QuizDraft]:
     quizzes = (
         database.collection(QUIZ_COLLECTION)
-        .where("teacher_id", "==", teacher_uid)
-        .where("status", "==", "draft")
+        .where(filter=FieldFilter("teacher_id", "==", teacher_uid))
+        .where(filter=FieldFilter("status", "==", "draft"))
         .stream()
     )
     return [
@@ -312,8 +377,8 @@ def list_published_quizzes(
 ) -> list[QuizDraft]:
     quizzes = (
         database.collection(QUIZ_COLLECTION)
-        .where("teacher_id", "==", teacher_uid)
-        .where("status", "==", "published")
+        .where(filter=FieldFilter("teacher_id", "==", teacher_uid))
+        .where(filter=FieldFilter("status", "==", "published"))
         .stream()
     )
     current_time = utc_now()
@@ -353,6 +418,16 @@ def update_quiz_draft(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only quiz drafts can be modified.",
         )
+    realtime_lock = (
+        database.collection(REALTIME_LOCK_COLLECTION)
+        .document(quiz_id)
+        .get()
+    )
+    if (realtime_lock.to_dict() or {}).get("active_session_id"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A quiz with an active realtime session cannot be modified.",
+        )
 
     if "title" in update.model_fields_set and update.title is None:
         raise HTTPException(status_code=422, detail="Quiz title cannot be empty.")
@@ -362,9 +437,19 @@ def update_quiz_draft(
         "title",
         "description",
         "student_instructions",
+        "delivery_mode",
         "time_limit_minutes",
         "passing_score_percentage",
+        "max_attempts",
         "difficulty",
+        "question_timer_seconds",
+        "max_participants",
+        "randomize_questions",
+        "randomize_answers",
+        "display_leaderboard",
+        "show_correct_answers",
+        "allow_late_joining",
+        "auto_advance",
         "opening_at",
         "closing_at",
         "questions",
@@ -374,6 +459,15 @@ def update_quiz_draft(
 
     opening_at = merged.get("opening_at")
     closing_at = merged.get("closing_at")
+    if merged.get("delivery_mode", "assignment") == "realtime" and any(
+        question.get("type") == "essay"
+        for question in merged.get("questions", [])
+        if isinstance(question, dict)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Realtime quizzes cannot include essay questions.",
+        )
     if opening_at is not None and closing_at is not None:
         if opening_at >= closing_at:
             raise HTTPException(
@@ -423,9 +517,18 @@ def update_quiz_draft(
         "title": merged["title"],
         "description": merged.get("description"),
         "student_instructions": merged.get("student_instructions"),
+        "delivery_mode": merged.get("delivery_mode", "assignment"),
         "time_limit_minutes": merged.get("time_limit_minutes"),
         "passing_score_percentage": merged.get("passing_score_percentage", 70),
+        "max_attempts": merged.get("max_attempts", 1),
         "difficulty": merged.get("difficulty", "medium"),
+        "question_timer_seconds": merged.get("question_timer_seconds", 20),
+        "max_participants": merged.get("max_participants"),
+        "randomize_questions": merged.get("randomize_questions", False),
+        "randomize_answers": merged.get("randomize_answers", False),
+        "display_leaderboard": merged.get("display_leaderboard", False),
+        "show_correct_answers": merged.get("show_correct_answers", False),
+        "allow_late_joining": merged.get("allow_late_joining", False),
         "opening_at": opening_at,
         "closing_at": closing_at,
         "questions": questions_to_save,
@@ -459,33 +562,145 @@ def delete_quiz_draft(
     """Delete an owned quiz draft without affecting related records."""
     quiz_id = validate_document_id(quiz_id, "quiz ID")
     quiz_ref = database.collection(QUIZ_COLLECTION).document(quiz_id)
-    snapshot = quiz_ref.get()
-    if not snapshot.exists:
-        raise HTTPException(status_code=404, detail="Quiz draft not found.")
-
-    current = snapshot.to_dict() or {}
-    if current.get("teacher_id") != teacher_uid:
-        raise HTTPException(status_code=404, detail="Quiz draft not found.")
-    if current.get("status") != "draft":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Only quiz drafts can be deleted.",
-        )
-    _, lesson_data = lesson_snapshot(database, current.get("lesson_id", ""))
-    if (
-        lesson_data.get("teacher_id") != teacher_uid
-        or lesson_data.get("class_id") != current.get("class_id")
-        or lesson_data.get("subject_id") != current.get("subject_id")
-    ):
-        raise HTTPException(status_code=404, detail="Quiz draft not found.")
-    require_teacher_lesson_access(database, teacher_uid, lesson_data)
-
     try:
-        quiz_ref.delete()
+        @firestore.transactional
+        def delete_draft(transaction):
+            snapshot = quiz_ref.get(transaction=transaction)
+            realtime_lock_ref = database.collection(REALTIME_LOCK_COLLECTION).document(
+                quiz_id
+            )
+            realtime_lock = realtime_lock_ref.get(transaction=transaction)
+            if not snapshot.exists:
+                raise HTTPException(status_code=404, detail="Quiz draft not found.")
+
+            current = snapshot.to_dict() or {}
+            if current.get("teacher_id") != teacher_uid:
+                raise HTTPException(status_code=404, detail="Quiz draft not found.")
+            if current.get("status") != "draft":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Only quiz drafts can be deleted.",
+                )
+            if (realtime_lock.to_dict() or {}).get("active_session_id"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A quiz with an active realtime session cannot be deleted.",
+                )
+
+            submitted_attempts = transaction.get(
+                database.collection(ATTEMPT_COLLECTION)
+                .where(filter=FieldFilter("quiz_id", "==", quiz_id))
+                .limit(1)
+            )
+            in_progress_attempts = transaction.get(
+                database.collection(ATTEMPT_DRAFT_COLLECTION)
+                .where(filter=FieldFilter("quiz_id", "==", quiz_id))
+                .limit(1)
+            )
+            if (
+                next(iter(submitted_attempts), None) is not None
+                or next(iter(in_progress_attempts), None) is not None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Quiz drafts with student attempts cannot be deleted.",
+                )
+
+            _, lesson_data = lesson_snapshot(database, current.get("lesson_id", ""))
+            if (
+                lesson_data.get("teacher_id") != teacher_uid
+                or lesson_data.get("class_id") != current.get("class_id")
+                or lesson_data.get("subject_id") != current.get("subject_id")
+            ):
+                raise HTTPException(status_code=404, detail="Quiz draft not found.")
+            require_teacher_lesson_access(database, teacher_uid, lesson_data)
+            transaction.delete(quiz_ref)
+
+        delete_draft(database.transaction())
     except Exception as exc:
+        if isinstance(exc, HTTPException):
+            raise
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to delete quiz draft.",
+        ) from exc
+
+
+def unpublish_quiz(
+    database: Any,
+    quiz_id: str,
+    teacher_uid: str,
+    *,
+    request_id: str | None = None,
+) -> QuizDraft:
+    """Return an owned, inactive published quiz to draft without deleting records."""
+    quiz_id = validate_document_id(quiz_id, "quiz ID")
+    quiz_ref = database.collection(QUIZ_COLLECTION).document(quiz_id)
+
+    try:
+        @firestore.transactional
+        def unpublish(transaction):
+            snapshot = quiz_ref.get(transaction=transaction)
+            if not snapshot.exists:
+                raise HTTPException(status_code=404, detail="Quiz not found.")
+
+            current = snapshot.to_dict() or {}
+            if current.get("teacher_id") != teacher_uid:
+                raise HTTPException(status_code=404, detail="Quiz not found.")
+            if current.get("status") != "published":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Only published quizzes can be unpublished.",
+                )
+            if _quiz_is_open(current, utc_now()):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An open quiz cannot be unpublished.",
+                )
+
+            attempts = transaction.get(
+            database.collection(ATTEMPT_COLLECTION)
+            .where(filter=FieldFilter("quiz_id", "==", quiz_id))
+                .limit(1)
+            )
+            in_progress_attempts = transaction.get(
+            database.collection(ATTEMPT_DRAFT_COLLECTION)
+            .where(filter=FieldFilter("quiz_id", "==", quiz_id))
+                .limit(1)
+            )
+            if (
+                next(iter(attempts), None) is not None
+                or next(iter(in_progress_attempts), None) is not None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A quiz with student attempts cannot be unpublished.",
+                )
+
+            transaction.update(
+                quiz_ref,
+                {"status": "draft", "updated_at": SERVER_TIMESTAMP},
+            )
+
+        unpublish(database.transaction())
+        saved_snapshot = quiz_ref.get()
+        if not saved_snapshot.exists:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to retrieve unpublished quiz.",
+            )
+        return quiz_draft_response(quiz_id, saved_snapshot.to_dict() or {})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Quiz unpublish failed (request_id=%s, quiz_id=%s).",
+            request_id or "unknown",
+            quiz_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to unpublish quiz.",
         ) from exc
 
 
@@ -510,6 +725,11 @@ def publish_quiz(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only quiz drafts can be published.",
+        )
+    if current.get("delivery_mode", "assignment") != "assignment":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Realtime quizzes are hosted as live sessions, not published as assignments.",
         )
     if not current.get("questions"):
         raise HTTPException(

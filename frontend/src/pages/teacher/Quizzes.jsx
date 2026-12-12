@@ -8,6 +8,7 @@ import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
 import DraftReview from "./quizzes/QuizDraftReview.jsx";
 import QuizResults from "./quizzes/QuizResults.jsx";
+import TeacherRealtimeHost from "./quizzes/TeacherRealtimeHost.jsx";
 import "./Quizzes.css";
 
 const QUESTION_TYPES = [
@@ -16,22 +17,65 @@ const QUESTION_TYPES = [
   ["identification", "Identification"],
   ["essay", "Essay"],
 ];
+const GENERATION_QUESTION_TOTAL = 5;
+const QUIZ_RECORDS_PAGE_SIZE = 8;
 const WORKFLOW_PHASES = [
   ["1", "Quiz setup"],
   ["2", "Quiz maker"],
-  ["3", "Quiz draft"],
+  ["3", "Quiz records"],
 ];
 
-const EMPTY_COUNTS = Object.fromEntries(QUESTION_TYPES.map(([type]) => [type, "0"]));
+function getAutomaticQuestionCounts(lesson) {
+  const blocks = Array.isArray(lesson?.content?.blocks) ? lesson.content.blocks : [];
+  const content = blocks
+    .map((block) => [
+      typeof block?.text === "string" ? block.text : "",
+      Array.isArray(block?.items) ? block.items.join(" ") : "",
+    ].join(" "))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const topic = typeof lesson?.topic === "string" ? lesson.topic.trim() : "";
+  const hasDefinition =
+    /\b(?:defined as|refers to|means|is called|known as|definition of|the term)\b/i.test(content);
+  const hasTopicDefinition = topic.length >= 3 && content.toLowerCase().includes(topic.toLowerCase());
+  const wordCount = content.match(/\S+/g)?.length ?? 0;
+  const sentenceCount = content.split(/[.!?]+/).filter((sentence) => sentence.trim()).length;
+  const supportsEssay =
+    wordCount >= 80 &&
+    sentenceCount >= 4 &&
+    /\b(?:because|therefore|as a result|compare|contrast|relationship|cause|effect|impact|process(?:es)?|explain|why|how|analy[sz]e|evaluate)\b/i.test(
+      content,
+    );
+
+  const counts = {
+    multiple_choice: 2,
+    true_false: 1,
+    identification: 1,
+    essay: 1,
+  };
+
+  if (!hasDefinition && !hasTopicDefinition) {
+    counts.multiple_choice += counts.identification;
+    counts.identification = 0;
+  }
+  if (!supportsEssay) {
+    counts.multiple_choice += counts.essay;
+    counts.essay = 0;
+  }
+
+  const distributedTotal = Object.values(counts).reduce((total, count) => total + count, 0);
+  counts.multiple_choice += GENERATION_QUESTION_TOTAL - distributedTotal;
+  return counts;
+}
 
 function validateCounts(counts) {
   const errors = {};
   const parsedCounts = {};
 
   for (const [type, label] of QUESTION_TYPES) {
-    const rawCount = counts[type];
-    const count = Number(rawCount);
-    if (rawCount.trim() === "" || !Number.isInteger(count) || count < 0 || count > 50) {
+    const count = counts[type];
+    if (!Number.isInteger(count) || count < 0 || count > 50) {
       errors[type] = `${label} count must be a whole number from 0 to 50.`;
     } else {
       parsedCounts[type] = count;
@@ -55,28 +99,12 @@ function validateCounts(counts) {
   };
 }
 
-function fieldErrorsFromResponse(payload) {
-  if (!Array.isArray(payload?.detail)) return {};
-
-  const fields = {};
-  for (const issue of payload.detail) {
-    const location = Array.isArray(issue?.loc) ? issue.loc : [];
-    const type = location.find((part) =>
-      QUESTION_TYPES.some(([questionType]) => questionType === part),
-    );
-    if (type) {
-      fields[type] = "The server rejected this count. Enter a whole number from 0 to 50.";
-    }
-  }
-  return fields;
-}
-
 function responseMessage(status) {
   if (status === 401 || status === 403) {
     return "Your teacher access could not be verified. Sign in with an active teacher account.";
   }
   if (status === 422) {
-    return "Generation failed validation. Check the question counts and selected lesson content.";
+    return "Generation failed validation. Check the selected lesson content and try again.";
   }
   if (status === 502 || status === 503) {
     return "The AI generation service is unavailable right now. Please try again later.";
@@ -87,26 +115,10 @@ function responseMessage(status) {
   return "The request could not be completed. Please check your selection and try again.";
 }
 
-function readValidationPayload(response) {
-  return response.json().catch(() => null);
-}
-
 function formatDraftDate(value) {
   if (!value) return "Unknown";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "Unknown" : date.toLocaleString();
-}
-
-function formatPhilippineDate(value) {
-  if (!value) return "Unknown";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Unknown"
-    : new Intl.DateTimeFormat("en-PH", {
-        dateStyle: "medium",
-        timeStyle: "short",
-        timeZone: "Asia/Manila",
-      }).format(date);
 }
 
 function manilaDateTimeToIso(value) {
@@ -147,27 +159,50 @@ export default function TeacherQuizzes() {
   const [publishError, setPublishError] = useState("");
   const [publishSuccess, setPublishSuccess] = useState("");
   const [isPublishing, setIsPublishing] = useState(false);
+  const [unpublishingQuizId, setUnpublishingQuizId] = useState("");
+  const [unpublishError, setUnpublishError] = useState("");
+  const [unpublishSuccess, setUnpublishSuccess] = useState("");
+  const [realtimeHostSession, setRealtimeHostSession] = useState(null);
+  const [hostingQuizId, setHostingQuizId] = useState("");
+  const [hostingError, setHostingError] = useState("");
+  const [realtimeHistory, setRealtimeHistory] = useState({});
+  const [historyError, setHistoryError] = useState("");
   const [lessonId, setLessonId] = useState("");
   const [subjectId, setSubjectId] = useState("");
   const [quizTitle, setQuizTitle] = useState("");
   const [quizDescription, setQuizDescription] = useState("");
   const [studentInstructions, setStudentInstructions] = useState("");
+  const [deliveryMode, setDeliveryMode] = useState("assignment");
   const [timeLimitMinutes, setTimeLimitMinutes] = useState("");
   const [passingScore, setPassingScore] = useState("70");
+  const [maxAttempts, setMaxAttempts] = useState("1");
+  const [questionTimerSeconds, setQuestionTimerSeconds] = useState("20");
+  const [maxParticipants, setMaxParticipants] = useState("");
+  const [randomizeQuestions, setRandomizeQuestions] = useState(false);
+  const [randomizeAnswers, setRandomizeAnswers] = useState(false);
+  const [displayLeaderboard, setDisplayLeaderboard] = useState(true);
+  const [showCorrectAnswers, setShowCorrectAnswers] = useState(false);
+  const [allowLateJoining, setAllowLateJoining] = useState(false);
+  const [autoAdvance, setAutoAdvance] = useState(false);
   const [difficulty, setDifficulty] = useState("medium");
   const [phase, setPhase] = useState(1);
   const [activeQuestionIndex, setActiveQuestionIndex] = useState(0);
-  const [counts, setCounts] = useState(EMPTY_COUNTS);
+  const [recordSearch, setRecordSearch] = useState("");
+  const [recordSubjectId, setRecordSubjectId] = useState("");
+  const [recordStatus, setRecordStatus] = useState("all");
+  const [recordsPage, setRecordsPage] = useState(1);
   const [instructions, setInstructions] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [formError, setFormError] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
   const [draft, setDraft] = useState(null);
+  const [dismissedReviewNoticeDraftId, setDismissedReviewNoticeDraftId] = useState(null);
   const [setupError, setSetupError] = useState("");
   const [isSavingSetup, setIsSavingSetup] = useState(false);
   const submissionLock = useRef(false);
   const setupSubmissionLock = useRef(false);
   const deleteSubmissionLock = useRef(false);
+  const unpublishSubmissionLock = useRef(false);
 
   const loadLessons = useCallback(async (activeUser) => {
     setLessonsLoading(true);
@@ -320,16 +355,27 @@ export default function TeacherQuizzes() {
 
   const handleGenerate = async (event) => {
     event.preventDefault();
-    if (submissionLock.current || !user) return;
+    if (submissionLock.current || !user || draft?.status !== "draft") return;
 
-    const { errors, parsedCounts } = validateCounts(counts);
-    setFieldErrors(errors);
+    const generationCounts = getAutomaticQuestionCounts(
+      lessons.find((lesson) => lesson.id === lessonId) ?? null,
+    );
+    if (deliveryMode === "realtime" && generationCounts.essay > 0) {
+      generationCounts.multiple_choice += generationCounts.essay;
+      generationCounts.essay = 0;
+    }
+    const { errors, parsedCounts } = validateCounts(generationCounts);
     setFormError("");
     if (!lessonId) {
       setFormError("Select a lesson before generating a quiz.");
       return;
     }
-    if (!parsedCounts) return;
+    if (!parsedCounts) {
+      setFormError(
+        Object.values(errors)[0] ?? "The automatic question distribution is invalid.",
+      );
+      return;
+    }
 
     submissionLock.current = true;
     setIsGenerating(true);
@@ -350,12 +396,6 @@ export default function TeacherQuizzes() {
       );
 
       if (!response.ok) {
-        const payload =
-          response.status === 422 ? await readValidationPayload(response) : null;
-        const apiFieldErrors = fieldErrorsFromResponse(payload);
-        if (Object.keys(apiFieldErrors).length > 0) {
-          setFieldErrors(apiFieldErrors);
-        }
         setFormError(responseMessage(response.status));
         return;
       }
@@ -384,6 +424,10 @@ export default function TeacherQuizzes() {
   const handleSaveSetup = async (event) => {
     event.preventDefault();
     if (!user || setupSubmissionLock.current || isSavingSetup) return;
+    if (draft?.status === "published") {
+      setSetupError("Published quizzes are read-only.");
+      return;
+    }
 
     const errors = {};
     if (!quizTitle.trim()) errors.title = "Quiz name is required.";
@@ -405,6 +449,31 @@ export default function TeacherQuizzes() {
       (!Number.isInteger(parsedTimeLimit) || parsedTimeLimit < 1)
     ) {
       errors.timeLimit = "Time limit must be a positive whole number of minutes.";
+    }
+    const parsedMaxAttempts = Number(maxAttempts);
+    if (
+      deliveryMode === "assignment" &&
+      (!Number.isInteger(parsedMaxAttempts) || parsedMaxAttempts < 1 || parsedMaxAttempts > 5)
+    ) {
+      errors.maxAttempts = "Maximum attempts must be a whole number from 1 to 5.";
+    }
+    const parsedQuestionTimer = Number(questionTimerSeconds);
+    if (
+      deliveryMode === "realtime" &&
+      (!Number.isInteger(parsedQuestionTimer) ||
+        parsedQuestionTimer < 5 ||
+        parsedQuestionTimer > 300)
+    ) {
+      errors.questionTimer = "Question timer must be from 5 to 300 seconds.";
+    }
+    const parsedMaxParticipants =
+      maxParticipants.trim() === "" ? null : Number(maxParticipants);
+    if (
+      deliveryMode === "realtime" &&
+      parsedMaxParticipants !== null &&
+      (!Number.isInteger(parsedMaxParticipants) || parsedMaxParticipants < 1)
+    ) {
+      errors.maxParticipants = "Maximum participants must be a positive whole number.";
     }
 
     const selectedLesson = lessons.find((item) => item.id === lessonId);
@@ -430,8 +499,20 @@ export default function TeacherQuizzes() {
         title: quizTitle.trim(),
         description: quizDescription.trim() || null,
         student_instructions: studentInstructions.trim() || null,
-        time_limit_minutes: parsedTimeLimit,
+        delivery_mode: deliveryMode,
+        time_limit_minutes: deliveryMode === "assignment" ? parsedTimeLimit : null,
         passing_score_percentage: parsedPassingScore,
+        max_attempts: deliveryMode === "assignment" ? parsedMaxAttempts : 1,
+        question_timer_seconds:
+          deliveryMode === "realtime" ? parsedQuestionTimer : 20,
+        max_participants:
+          deliveryMode === "realtime" ? parsedMaxParticipants : null,
+        randomize_questions: deliveryMode === "realtime" && randomizeQuestions,
+        randomize_answers: deliveryMode === "realtime" && randomizeAnswers,
+        display_leaderboard: deliveryMode === "realtime" && displayLeaderboard,
+        show_correct_answers: deliveryMode === "realtime" && showCorrectAnswers,
+        allow_late_joining: deliveryMode === "realtime" && allowLateJoining,
+        auto_advance: deliveryMode === "realtime" && autoAdvance,
       };
       const response = await authenticatedFetch(
         user,
@@ -514,13 +595,19 @@ export default function TeacherQuizzes() {
   };
 
   const handleDeleteQuestion = (index) => {
+    const questions = draft?.questions ?? [];
+    if (!Number.isInteger(index) || index < 0 || index >= questions.length) return;
+
+    const remainingCount = questions.length - 1;
     setDraft((current) => ({
       ...current,
       questions: current.questions.filter((_, questionIndex) => questionIndex !== index),
+      validation_report: null,
     }));
-    setActiveQuestionIndex((current) =>
-      Math.max(0, Math.min(current, draft.questions.length - 2)),
-    );
+    setActiveQuestionIndex((current) => {
+      const nextIndex = index < current ? current - 1 : current;
+      return Math.min(Math.max(0, nextIndex), Math.max(0, remainingCount - 1));
+    });
   };
 
   const handleMoveQuestion = (index, direction) => {
@@ -549,30 +636,56 @@ export default function TeacherQuizzes() {
   };
 
   const openSavedDraft = (savedDraft) => {
+    setDismissedReviewNoticeDraftId(null);
     setLessonId(savedDraft.lesson_id);
     setSubjectId(savedDraft.subject_id);
     setQuizTitle(savedDraft.title || "");
     setQuizDescription(savedDraft.description || "");
     setStudentInstructions(savedDraft.student_instructions || "");
+    setDeliveryMode(savedDraft.delivery_mode || "assignment");
     setTimeLimitMinutes(
       savedDraft.time_limit_minutes == null ? "" : String(savedDraft.time_limit_minutes),
     );
     setPassingScore(String(savedDraft.passing_score_percentage ?? 70));
+    setMaxAttempts(String(savedDraft.max_attempts ?? 1));
+    setQuestionTimerSeconds(String(savedDraft.question_timer_seconds ?? 20));
+    setMaxParticipants(
+      savedDraft.max_participants == null ? "" : String(savedDraft.max_participants),
+    );
+    setRandomizeQuestions(savedDraft.randomize_questions === true);
+    setRandomizeAnswers(savedDraft.randomize_answers === true);
+    setDisplayLeaderboard(savedDraft.display_leaderboard !== false);
+    setShowCorrectAnswers(savedDraft.show_correct_answers === true);
+    setAllowLateJoining(savedDraft.allow_late_joining === true);
+    setAutoAdvance(savedDraft.auto_advance === true);
     setDifficulty(savedDraft.difficulty || "medium");
     setDraft(savedDraft);
     setActiveQuestionIndex(0);
-    setPhase(3);
+    setPhase(2);
   };
 
   const returnToSetup = () => {
+    if (draft?.status === "published") return;
     if (draft) {
       setQuizTitle(draft.title || "");
       setQuizDescription(draft.description || "");
       setStudentInstructions(draft.student_instructions || "");
+      setDeliveryMode(draft.delivery_mode || "assignment");
       setTimeLimitMinutes(
         draft.time_limit_minutes == null ? "" : String(draft.time_limit_minutes),
       );
       setPassingScore(String(draft.passing_score_percentage ?? 70));
+      setMaxAttempts(String(draft.max_attempts ?? 1));
+      setQuestionTimerSeconds(String(draft.question_timer_seconds ?? 20));
+      setMaxParticipants(
+        draft.max_participants == null ? "" : String(draft.max_participants),
+      );
+      setRandomizeQuestions(draft.randomize_questions === true);
+      setRandomizeAnswers(draft.randomize_answers === true);
+      setDisplayLeaderboard(draft.display_leaderboard !== false);
+      setShowCorrectAnswers(draft.show_correct_answers === true);
+      setAllowLateJoining(draft.allow_late_joining === true);
+      setAutoAdvance(draft.auto_advance === true);
       setSubjectId(draft.subject_id || "");
       setLessonId(draft.lesson_id || "");
     }
@@ -708,6 +821,133 @@ export default function TeacherQuizzes() {
     }
   };
 
+  const handleUnpublish = async (publishedQuiz) => {
+    if (
+      !user ||
+      unpublishSubmissionLock.current ||
+      deleteSubmissionLock.current
+    ) {
+      return;
+    }
+
+    const title = publishedQuiz.published_title || publishedQuiz.title;
+    if (
+      !window.confirm(
+        `Unpublish "${title}"? Students will no longer be able to access it.`,
+      )
+    ) {
+      return;
+    }
+
+    unpublishSubmissionLock.current = true;
+    setUnpublishingQuizId(publishedQuiz.id);
+    setUnpublishError("");
+    setUnpublishSuccess("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(publishedQuiz.id)}/unpublish`,
+        { method: "POST" },
+      );
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!response.ok) {
+        setUnpublishError(
+          typeof payload?.detail === "string"
+            ? payload.detail
+            : "Unable to unpublish this quiz. Please try again.",
+        );
+        return;
+      }
+
+      setUnpublishSuccess(`"${title}" was unpublished.`);
+      if (draft?.id === publishedQuiz.id) setDraft(payload);
+      await Promise.all([loadQuizDrafts(user), loadPublishedQuizzes(user)]);
+    } catch (error) {
+      console.error("Unpublish quiz request failed:", error);
+      setUnpublishError(
+        "The unpublish request could not be completed. Check your connection and try again.",
+      );
+    } finally {
+      unpublishSubmissionLock.current = false;
+      setUnpublishingQuizId("");
+    }
+  };
+
+  const handleHostRealtimeQuiz = async (savedDraft) => {
+    if (!user || hostingQuizId) return;
+    setHostingQuizId(savedDraft.id);
+    setHostingError("");
+    try {
+      const recoverResponse = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(savedDraft.id)}/realtime-sessions/current`,
+      );
+      if (recoverResponse.ok) {
+        const session = await recoverResponse.json();
+        if (!session?.session_id || !["waiting", "active", "paused"].includes(session.status)) {
+          throw new Error("The server returned an invalid recoverable Realtime session.");
+        }
+        setRealtimeHostSession(session);
+        return;
+      }
+      if (recoverResponse.status !== 404) {
+        let detail = "Unable to recover the existing live quiz session.";
+        try {
+          const errorData = await recoverResponse.json();
+          if (typeof errorData.detail === "string") detail = errorData.detail;
+        } catch {
+          // Keep the safe message when the server does not return JSON.
+        }
+        setHostingError(detail);
+        return;
+      }
+
+      const createResponse = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(savedDraft.id)}/realtime-sessions`,
+        { method: "POST" },
+      );
+      if (!createResponse.ok) {
+        let detail = "Unable to create the live quiz room.";
+        try {
+          const errorData = await createResponse.json();
+          if (typeof errorData.detail === "string") detail = errorData.detail;
+        } catch {
+          // Keep the safe message when the server does not return JSON.
+        }
+        setHostingError(detail);
+        return;
+      }
+      const session = await createResponse.json();
+      if (!session?.session_id || !session?.room_code) {
+        throw new Error("The server returned an invalid realtime session.");
+      }
+      setRealtimeHostSession(session);
+    } catch (error) {
+      console.error("Could not create realtime quiz room:", error);
+      setHostingError(error.message || "Unable to create the live quiz room.");
+    } finally {
+      setHostingQuizId("");
+    }
+  };
+
+  const loadRealtimeHistory = async (record) => {
+    setHistoryError("");
+    try {
+      const response = await authenticatedFetch(user, `/api/quizzes/${encodeURIComponent(record.id)}/realtime-sessions`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Unable to load Realtime session history.");
+      setRealtimeHistory((current) => ({ ...current, [record.id]: data }));
+    } catch (error) {
+      setHistoryError(error.message || "Unable to load Realtime session history.");
+    }
+  };
+
   if (authState !== "authorized") {
     const message = {
       checking: "Verifying teacher access...",
@@ -727,6 +967,11 @@ export default function TeacherQuizzes() {
   }
 
   const selectedLesson = lessons.find((lesson) => lesson.id === lessonId) ?? null;
+  const automaticQuestionCounts = getAutomaticQuestionCounts(selectedLesson);
+  const requestedQuestionCount = Object.values(automaticQuestionCounts).reduce(
+    (total, count) => total + count,
+    0,
+  );
   const subjectOptions = teacherClasses
     .flatMap((schoolClass) => schoolClass.assigned_subjects || [])
     .filter(
@@ -753,6 +998,42 @@ export default function TeacherQuizzes() {
         .map((item) => item.section),
     ),
   ].sort();
+  const allQuizRecords = [...quizDrafts, ...publishedQuizzes].sort((left, right) => {
+    const leftDate = new Date(left.updated_at || left.created_at || "").getTime();
+    const rightDate = new Date(right.updated_at || right.created_at || "").getTime();
+    return (Number.isNaN(rightDate) ? 0 : rightDate) -
+        (Number.isNaN(leftDate) ? 0 : leftDate);
+  });
+  const searchTerm = recordSearch.trim().toLowerCase();
+  const filteredQuizRecords = allQuizRecords.filter((record) => {
+    const title = record.status === "published"
+        ? record.published_title || record.title
+        : record.title;
+    return (
+        (!searchTerm || title.toLowerCase().includes(searchTerm)) &&
+        (!recordSubjectId || record.subject_id === recordSubjectId) &&
+        (recordStatus === "all" || record.status === recordStatus)
+    );
+  });
+  const totalRecordPages = Math.ceil(filteredQuizRecords.length / QUIZ_RECORDS_PAGE_SIZE);
+  const currentRecordsPage = Math.max(
+    1,
+    Math.min(recordsPage, Math.max(1, totalRecordPages)),
+  );
+  const recordStartIndex = (currentRecordsPage - 1) * QUIZ_RECORDS_PAGE_SIZE;
+  const pageQuizRecords = filteredQuizRecords.slice(
+    recordStartIndex,
+    recordStartIndex + QUIZ_RECORDS_PAGE_SIZE,
+  );
+  const visiblePageStart = Math.max(
+    1,
+    Math.min(currentRecordsPage - 2, totalRecordPages - 4),
+  );
+  const visiblePageEnd = Math.min(totalRecordPages, visiblePageStart + 4);
+  const visiblePageNumbers = Array.from(
+    { length: Math.max(0, visiblePageEnd - visiblePageStart + 1) },
+    (_, index) => visiblePageStart + index,
+  );
 
   if (selectedPublishedQuiz) {
     return (
@@ -771,6 +1052,26 @@ export default function TeacherQuizzes() {
     );
   }
 
+  if (realtimeHostSession) {
+    return (
+      <PortalLayout
+        role="teacher"
+        pageClassName="page-teacher-quizzes"
+        title="Realtime Quiz Host"
+        description="Host and manage your live quiz session."
+      >
+        <TeacherRealtimeHost
+          user={user}
+          initialSession={realtimeHostSession}
+          onClose={() => {
+            setRealtimeHostSession(null);
+            loadQuizDrafts(user);
+          }}
+        />
+      </PortalLayout>
+    );
+  }
+
   return (
     <PortalLayout
       role="teacher"
@@ -778,34 +1079,40 @@ export default function TeacherQuizzes() {
       title="Quizzes"
       description="Generate and review lesson-based quiz drafts."
     >
-      <nav className="quiz-phase-navigation" aria-label="Quiz creation phases">
-        {WORKFLOW_PHASES.map(([number, label], index) => {
-          const targetPhase = index + 1;
-          const disabled = targetPhase > 1 && !draft;
-          return (
-            <button
-              type="button"
-              key={number}
-              className={phase === targetPhase ? "active" : ""}
-              aria-current={phase === targetPhase ? "step" : undefined}
-              disabled={disabled}
-              onClick={() => targetPhase === 1 ? returnToSetup() : setPhase(targetPhase)}
-            >
-              <span>{number}</span>
-              {label}
-            </button>
-          );
-        })}
-      </nav>
+      <div className="quiz-workspace-layout">
+        <section className="quiz-workspace-main" aria-label="Quiz workspace">
+          <div className="quiz-workspace-topbar">
+            <nav className="quiz-phase-navigation" aria-label="Quiz creation phases">
+              {WORKFLOW_PHASES.map(([number, label], index) => {
+                const targetPhase = index + 1;
+                const disabled =
+                  (targetPhase === 2 && !draft) ||
+                  (targetPhase === 1 && draft?.status === "published");
+                return (
+                  <button
+                    type="button"
+                    key={number}
+                    className={phase === targetPhase ? "active" : ""}
+                    aria-current={phase === targetPhase ? "step" : undefined}
+                    disabled={disabled}
+                    onClick={() => targetPhase === 1 ? returnToSetup() : setPhase(targetPhase)}
+                  >
+                    <span>{number}</span>
+                    {label}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
 
-      {lessonsError && (
-        <div className="quiz-form-message error" role="alert">
-          {lessonsError}
-          <button type="button" className="secondary-button" onClick={() => loadLessons(user)}>
-            Retry
-          </button>
-        </div>
-      )}
+          {lessonsError && (
+            <div className="quiz-form-message error" role="alert">
+              {lessonsError}
+              <button type="button" className="secondary-button" onClick={() => loadLessons(user)}>
+                Retry
+              </button>
+            </div>
+          )}
 
       {phase === 1 && (
         <section className="quiz-generator-panel quiz-setup-panel" aria-labelledby="quiz-setup-title">
@@ -815,6 +1122,35 @@ export default function TeacherQuizzes() {
             <p>Set the class context and student-facing details before adding questions.</p>
           </div>
           <form className="quiz-generator-form" onSubmit={handleSaveSetup} noValidate>
+            <fieldset className="quiz-delivery-mode">
+              <legend>How will students take this quiz?</legend>
+              <label className={deliveryMode === "assignment" ? "selected" : ""}>
+                <input
+                  type="radio"
+                  name="delivery-mode"
+                  value="assignment"
+                  checked={deliveryMode === "assignment"}
+                  onChange={() => setDeliveryMode("assignment")}
+                />
+                <span>
+                  <strong>Assignment</strong>
+                  <small>Students complete it independently during an assigned period.</small>
+                </span>
+              </label>
+              <label className={deliveryMode === "realtime" ? "selected" : ""}>
+                <input
+                  type="radio"
+                  name="delivery-mode"
+                  value="realtime"
+                  checked={deliveryMode === "realtime"}
+                  onChange={() => setDeliveryMode("realtime")}
+                />
+                <span>
+                  <strong>Realtime</strong>
+                  <small>Host a live quiz session students join with a room code.</small>
+                </span>
+              </label>
+            </fieldset>
             <label className="quiz-edit-field">
               Quiz name
               <input
@@ -825,25 +1161,30 @@ export default function TeacherQuizzes() {
               />
               {fieldErrors.title && <span className="quiz-field-error" role="alert">{fieldErrors.title}</span>}
             </label>
-            <label className="quiz-edit-field">
-              Quiz description
-              <textarea
-                aria-label="Quiz description"
-                rows="2"
-                value={quizDescription}
-                onChange={(event) => setQuizDescription(event.target.value)}
-              />
-            </label>
-            <label className="quiz-edit-field">
-              Student instructions
-              <textarea
-                aria-label="Student instructions"
-                rows="3"
-                value={studentInstructions}
-                onChange={(event) => setStudentInstructions(event.target.value)}
-                placeholder="Tell students how to complete the quiz."
-              />
-            </label>
+            <details className="quiz-setup-secondary">
+              <summary>Description and student instructions</summary>
+              <div className="quiz-setup-secondary-fields">
+                <label className="quiz-edit-field">
+                  Quiz description
+                  <textarea
+                    aria-label="Quiz description"
+                    rows="2"
+                    value={quizDescription}
+                    onChange={(event) => setQuizDescription(event.target.value)}
+                  />
+                </label>
+                <label className="quiz-edit-field">
+                  Student instructions
+                  <textarea
+                    aria-label="Student instructions"
+                    rows="3"
+                    value={studentInstructions}
+                    onChange={(event) => setStudentInstructions(event.target.value)}
+                    placeholder="Tell students how to complete the quiz."
+                  />
+                </label>
+              </div>
+            </details>
             <div className="quiz-count-fields">
               <label className="quiz-edit-field">
                 Subject
@@ -899,33 +1240,89 @@ export default function TeacherQuizzes() {
                 </span>
               </div>
             )}
-            <div className="quiz-count-fields">
-              <label className="quiz-edit-field">
-                Time limit (minutes, optional)
-                <input
-                  aria-label="Time limit"
-                  type="number"
-                  min="1"
-                  value={timeLimitMinutes}
-                  aria-invalid={Boolean(fieldErrors.timeLimit)}
-                  onChange={(event) => setTimeLimitMinutes(event.target.value)}
-                />
-                {fieldErrors.timeLimit && <span className="quiz-field-error" role="alert">{fieldErrors.timeLimit}</span>}
-              </label>
-              <label className="quiz-edit-field">
-                Passing score (%)
-                <input
-                  aria-label="Passing score"
-                  type="number"
-                  min="0"
-                  max="100"
-                  value={passingScore}
-                  aria-invalid={Boolean(fieldErrors.passingScore)}
-                  onChange={(event) => setPassingScore(event.target.value)}
-                />
-                {fieldErrors.passingScore && <span className="quiz-field-error" role="alert">{fieldErrors.passingScore}</span>}
-              </label>
-            </div>
+            {deliveryMode === "assignment" ? (
+              <div className="quiz-count-fields">
+                <label className="quiz-edit-field">
+                  Time limit (minutes, optional)
+                  <input
+                    aria-label="Time limit"
+                    type="number"
+                    min="1"
+                    value={timeLimitMinutes}
+                    aria-invalid={Boolean(fieldErrors.timeLimit)}
+                    onChange={(event) => setTimeLimitMinutes(event.target.value)}
+                  />
+                  {fieldErrors.timeLimit && <span className="quiz-field-error" role="alert">{fieldErrors.timeLimit}</span>}
+                </label>
+                <label className="quiz-edit-field">
+                  Passing score (%)
+                  <input
+                    aria-label="Passing score"
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={passingScore}
+                    aria-invalid={Boolean(fieldErrors.passingScore)}
+                    onChange={(event) => setPassingScore(event.target.value)}
+                  />
+                  {fieldErrors.passingScore && <span className="quiz-field-error" role="alert">{fieldErrors.passingScore}</span>}
+                </label>
+                <label className="quiz-edit-field">
+                  Maximum attempts
+                  <input
+                    aria-label="Maximum attempts"
+                    type="number"
+                    min="1"
+                    max="5"
+                    value={maxAttempts}
+                    aria-invalid={Boolean(fieldErrors.maxAttempts)}
+                    onChange={(event) => setMaxAttempts(event.target.value)}
+                  />
+                  {fieldErrors.maxAttempts && <span className="quiz-field-error" role="alert">{fieldErrors.maxAttempts}</span>}
+                </label>
+              </div>
+            ) : (
+              <div className="quiz-realtime-settings">
+                <div className="quiz-count-fields">
+                  <label className="quiz-edit-field">
+                    Seconds per question
+                    <input
+                      aria-label="Question timer"
+                      type="number"
+                      min="5"
+                      max="300"
+                      value={questionTimerSeconds}
+                      aria-invalid={Boolean(fieldErrors.questionTimer)}
+                      onChange={(event) => setQuestionTimerSeconds(event.target.value)}
+                    />
+                    {fieldErrors.questionTimer && <span className="quiz-field-error" role="alert">{fieldErrors.questionTimer}</span>}
+                  </label>
+                  <label className="quiz-edit-field">
+                    Maximum participants (optional)
+                    <input
+                      aria-label="Maximum participants"
+                      type="number"
+                      min="1"
+                      value={maxParticipants}
+                      aria-invalid={Boolean(fieldErrors.maxParticipants)}
+                      onChange={(event) => setMaxParticipants(event.target.value)}
+                    />
+                    {fieldErrors.maxParticipants && <span className="quiz-field-error" role="alert">{fieldErrors.maxParticipants}</span>}
+                  </label>
+                </div>
+                <div className="quiz-realtime-toggles">
+                  <label><input type="checkbox" checked={randomizeQuestions} onChange={(event) => setRandomizeQuestions(event.target.checked)} /> Randomize question order</label>
+                  <label><input type="checkbox" checked={randomizeAnswers} onChange={(event) => setRandomizeAnswers(event.target.checked)} /> Randomize answer choices</label>
+                  <label><input type="checkbox" checked={displayLeaderboard} onChange={(event) => setDisplayLeaderboard(event.target.checked)} /> Show leaderboard to students</label>
+                  <label><input type="checkbox" checked={showCorrectAnswers} onChange={(event) => setShowCorrectAnswers(event.target.checked)} /> Reveal correct answers after each question</label>
+                  <label><input type="checkbox" checked={allowLateJoining} onChange={(event) => setAllowLateJoining(event.target.checked)} /> Allow students to join after start</label>
+                  <label><input type="checkbox" checked={autoAdvance} onChange={(event) => setAutoAdvance(event.target.checked)} /> Automatically advance when timer expires</label>
+                </div>
+                <p className="quiz-help-text">
+                  Realtime quizzes use multiple-choice, true/false, and identification questions. Essay questions are not supported.
+                </p>
+              </div>
+            )}
             {setupError && <p className="quiz-form-message error" role="alert">{setupError}</p>}
             <div className="quiz-phase-actions">
               <button
@@ -943,298 +1340,472 @@ export default function TeacherQuizzes() {
       {phase === 2 && (
         <section className="quiz-generator-panel quiz-maker-panel" aria-labelledby="quiz-maker-title">
           <div className="quiz-panel-heading">
-            <p className="quiz-eyebrow">Phase 2 of 3</p>
-            <h3 id="quiz-maker-title">{draft?.title || "Quiz maker"}</h3>
-            <p>Generate lesson-grounded questions or add and edit questions yourself.</p>
-          </div>
-          {draft && (
-            <div className="quiz-maker-toolbar" role="group" aria-label="Quiz settings toolbar">
-              <div className="quiz-toolbar-group">
-                <span><strong>{draft.questions.length}</strong> questions</span>
+            <h2 id="quiz-maker-title">
+              {draft?.status === "published"
+                ? draft.published_title || draft.title
+                : draft?.title || "Quiz maker"}
+            </h2>
+            {draft && (
+              <div className="quiz-toolbar-meta" role="group" aria-label="Quiz information">
+                <span>
+                  <strong>{draft.questions.length}</strong>{" "}
+                  {draft.questions.length === 1 ? "Question" : "Questions"}
+                </span>
                 <span>Time: {draft.time_limit_minutes ? `${draft.time_limit_minutes} min` : "No limit"}</span>
                 <span>Passing: {draft.passing_score_percentage ?? 70}%</span>
               </div>
-              <button type="button" className="secondary-button" onClick={returnToSetup}>
-                Settings
+            )}
+          </div>
+          <section className="quiz-generation-options" aria-labelledby="quiz-generation-heading">
+            <form
+              id="quiz-generation-form"
+              className="quiz-generator-form quiz-generation-controls"
+              onSubmit={handleGenerate}
+              noValidate
+            >
+              <div className="quiz-generation-heading">
+                <h3 id="quiz-generation-heading">Generation settings</h3>
+                <span className="quiz-generation-always-visible">Always visible</span>
+                <span className="quiz-generation-total" aria-live="polite">
+                  {requestedQuestionCount} requested
+                </span>
+                <button
+                  className="primary-button quiz-toolbar-generate quiz-icon-button"
+                  type="submit"
+                  aria-label="Generate Questions"
+                  aria-busy={isGenerating}
+                  title={isGenerating ? "Generating questions" : "Generate questions"}
+                  disabled={                  isGenerating ||
+                  !draft ||
+                  draft.status !== "draft" ||
+                  lessonsLoading ||
+                  !selectedLesson}
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z" />
+                    <path d="m19 14 .9 2.1L22 17l-2.1.9L19 20l-.9-2.1L16 17l2.1-.9L19 14Z" />
+                  </svg>
+                  <span className="visually-hidden">Generate Questions</span>
+                </button>
+              </div>
+              <div className="quiz-generation-inputs">
+                <label className="quiz-edit-field">
+                  Difficulty
+                  <select
+                    aria-label="Difficulty"
+                    value={difficulty}
+                    disabled={draft?.status !== "draft"}
+                    onChange={(event) => setDifficulty(event.target.value)}
+                  >
+                    <option value="easy">Easy</option>
+                    <option value="medium">Medium</option>
+                    <option value="hard">Hard</option>
+                  </select>
+                </label>
+                <label className="quiz-edit-field">
+                  Optional AI focus instructions
+                  <textarea
+                    aria-label="Optional focus instructions"
+                    rows="1"
+                    maxLength="2000"
+                    value={instructions}
+                    disabled={draft?.status !== "draft"}
+                    onChange={(event) => setInstructions(event.target.value)}
+                    placeholder="Emphasize key terms introduced in this lesson."
+                  />
+                </label>
+              </div>
+              {formError && <p className="quiz-form-message error" role="alert">{formError}</p>}
+            </form>
+          </section>
+          <div className="quiz-maker-scroll">
+            {isGenerating && <p className="quiz-loading-message" role="status">Generating and validating questions with AI...</p>}
+
+            {draft && (
+              <>
+                <DraftReview
+                  mode="maker"
+                  draft={draft}
+                  lesson={selectedLesson}
+                  setDraft={setDraft}
+                  user={user}
+                  onSaved={() => loadQuizDrafts(user)}
+                  reviewNoticeDismissed={dismissedReviewNoticeDraftId === draft.id}
+                  onDismissReviewNotice={() => setDismissedReviewNoticeDraftId(draft.id)}
+                  activeQuestionIndex={activeQuestionIndex}
+                  setActiveQuestionIndex={setActiveQuestionIndex}
+                  onAddQuestion={handleAddQuestion}
+                  onDeleteQuestion={handleDeleteQuestion}
+                />
+              </>
+            )}
+          </div>
+          {draft && (
+            <div className="quiz-phase-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={returnToSetup}
+                disabled={draft.status === "published"}
+              >
+                Back to setup
               </button>
-              <button type="button" className="secondary-button" onClick={() => setPhase(3)} disabled={!draft.questions.length}>
-                Review draft
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setPhase(3)}
+                disabled={!draft.questions.length}
+              >
+                Continue to Quiz Records
               </button>
             </div>
           )}
+        </section>
+      )}
 
-          <form className="quiz-generator-form quiz-generation-controls" onSubmit={handleGenerate} noValidate>
+      {phase === 3 && (
+        <section className="quiz-records-page" aria-labelledby="quiz-records-title">
+          <header className="quiz-records-heading">
+            <div>
+              <h2 id="quiz-records-title">Quiz Records</h2>
+              <p>Search, open, publish, and manage your quizzes.</p>
+            </div>
+            <span>{allQuizRecords.length} records</span>
+          </header>
+
+          <div className="quiz-records-toolbar">
+            <label className="quiz-edit-field quiz-records-search">
+              Search quizzes
+              <input
+                type="search"
+                aria-label="Search quizzes by title"
+                placeholder="Search by title..."
+                value={recordSearch}
+                onChange={(event) => {
+                  setRecordSearch(event.target.value);
+                  setRecordsPage(1);
+                }}
+              />
+            </label>
             <label className="quiz-edit-field">
-              Difficulty
+              Subject
               <select
-                aria-label="Difficulty"
-                value={difficulty}
-                onChange={(event) => setDifficulty(event.target.value)}
+                aria-label="Filter quizzes by subject"
+                value={recordSubjectId}
+                onChange={(event) => {
+                  setRecordSubjectId(event.target.value);
+                  setRecordsPage(1);
+                }}
               >
-                <option value="easy">Easy</option>
-                <option value="medium">Medium</option>
-                <option value="hard">Hard</option>
+                <option value="">All subjects</option>
+                {subjectOptions.map((subject) => (
+                  <option value={subject.id} key={subject.id}>{subject.name}</option>
+                ))}
               </select>
             </label>
-            <fieldset className="quiz-count-fields">
-              <legend>Generate questions by type</legend>
-              {QUESTION_TYPES.map(([type, label]) => (
-                <label className="quiz-edit-field" key={type}>
-                  {label}
-                  <input
-                    aria-label={`${label} count`}
-                    aria-invalid={Boolean(fieldErrors[type])}
-                    type="number"
-                    min="0"
-                    max="50"
-                    step="1"
-                    value={counts[type]}
-                    onChange={(event) => {
-                      setCounts((current) => ({ ...current, [type]: event.target.value }));
-                      setFieldErrors((current) => ({ ...current, [type]: undefined }));
-                    }}
-                  />
-                  {fieldErrors[type] && <span className="quiz-field-error" role="alert">{fieldErrors[type]}</span>}
-                </label>
-              ))}
-            </fieldset>
             <label className="quiz-edit-field">
-              Optional AI focus instructions
-              <textarea
-                aria-label="Optional focus instructions"
-                rows="2"
-                maxLength="2000"
-                value={instructions}
-                onChange={(event) => setInstructions(event.target.value)}
-                placeholder="Emphasize key terms introduced in this lesson."
-              />
+              Status
+              <select
+                aria-label="Filter quizzes by status"
+                value={recordStatus}
+                onChange={(event) => {
+                  setRecordStatus(event.target.value);
+                  setRecordsPage(1);
+                }}
+              >
+                <option value="all">All statuses</option>
+                <option value="draft">Draft</option>
+                <option value="published">Published</option>
+              </select>
             </label>
-            {formError && <p className="quiz-form-message error" role="alert">{formError}</p>}
             <button
-              className="primary-button"
-              type="submit"
-              disabled={isGenerating || !draft || lessonsLoading || !selectedLesson}
+              type="button"
+              className="secondary-button quiz-records-clear"
+              disabled={!recordSearch && !recordSubjectId && recordStatus === "all"}
+              onClick={() => {
+                setRecordSearch("");
+                setRecordSubjectId("");
+                setRecordStatus("all");
+                setRecordsPage(1);
+              }}
             >
-              {isGenerating ? "Generating questions..." : "Generate Questions"}
+              Clear filters
             </button>
-          </form>
-          {isGenerating && <p className="quiz-loading-message" role="status">Generating and validating questions with AI...</p>}
+          </div>
 
-          {draft && (
-            <>
-              <DraftReview
-                mode="maker"
-                draft={draft}
-                lesson={selectedLesson}
-                setDraft={setDraft}
-                user={user}
-                onSaved={() => loadQuizDrafts(user)}
-                activeQuestionIndex={activeQuestionIndex}
-                setActiveQuestionIndex={setActiveQuestionIndex}
-                onAddQuestion={handleAddQuestion}
-              />
-              <div className="quiz-phase-actions">
-                <button type="button" className="secondary-button" onClick={returnToSetup}>
-                  Back to setup
-                </button>
-                <button
-                  type="button"
-                  className="primary-button"
-                  onClick={() => setPhase(3)}
-                  disabled={!draft.questions.length}
-                >
-                  Continue to Quiz Draft
-                </button>
-              </div>
-            </>
+          {publishSuccess && (
+            <p className="quiz-form-message success" role="status">{publishSuccess}</p>
           )}
-        </section>
-      )}
+          {deleteDraftSuccess && (
+            <p className="quiz-form-message success" role="status">{deleteDraftSuccess}</p>
+          )}
+          {deleteDraftError && (
+            <p className="quiz-form-message error" role="alert">{deleteDraftError}</p>
+          )}
+          {unpublishSuccess && (
+            <p className="quiz-form-message success" role="status">{unpublishSuccess}</p>
+          )}
+          {unpublishError && (
+            <p className="quiz-form-message error" role="alert">{unpublishError}</p>
+          )}
+          {hostingError && (
+            <p className="quiz-form-message error" role="alert">{hostingError}</p>
+          )}
+          {quizDraftsError && (
+            <div className="quiz-form-message error" role="alert">
+              {quizDraftsError}
+              <button type="button" className="secondary-button" onClick={() => loadQuizDrafts(user)}>
+                Retry drafts
+              </button>
+            </div>
+          )}
+          {publishedQuizzesError && (
+            <div className="quiz-form-message error" role="alert">
+              {publishedQuizzesError}
+              <button type="button" className="secondary-button" onClick={() => loadPublishedQuizzes(user)}>
+                Retry published quizzes
+              </button>
+            </div>
+          )}
+          {teacherClassesError && (
+            <p className="quiz-form-message error" role="alert">
+              Subject and class details may be unavailable.
+              <button type="button" className="secondary-button" onClick={() => loadTeacherClasses(user)}>
+                Retry assignments
+              </button>
+            </p>
+          )}
 
-      {phase === 3 && draft && (
-        <section className="quiz-review-phase">
-          <div className="quiz-phase-actions quiz-review-phase-actions">
-            <button type="button" className="secondary-button" onClick={() => setPhase(2)}>
-              Back to Quiz Maker
-            </button>
-            <button
-              type="button"
-              className="primary-button"
-              onClick={() => openPublishForm(draft)}
-              disabled={!draft.questions.length || draft.status === "published"}
-            >
-              Approve and Publish
-            </button>
+          <div className="quiz-records-table-frame">
+            {quizDraftsLoading || publishedQuizzesLoading ? (
+              <p className="quiz-loading-message" role="status">Loading quiz records...</p>
+            ) : filteredQuizRecords.length === 0 ? (
+              <p className="quiz-empty-message" role="status">
+                {allQuizRecords.length === 0
+                  ? "You have no quiz records yet."
+                  : "No quiz records match these filters."}
+              </p>
+            ) : (
+              <table className="quiz-records-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Quiz</th>
+                    <th scope="col">Subject</th>
+                    <th scope="col">Assignment</th>
+                    <th scope="col">Updated</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pageQuizRecords.map((record) => {
+                    const isPublished = record.status === "published";
+                    const title = isPublished
+                      ? record.published_title || record.title
+                      : record.title;
+                    const description = isPublished
+                      ? record.published_description ?? record.description
+                      : record.description;
+                    const targetClassId = isPublished
+                      ? record.target_class_id
+                      : record.class_id;
+                    const assignedClass = teacherClasses.find(
+                      (schoolClass) => schoolClass.id === targetClassId,
+                    );
+                    const gradeLevel = isPublished
+                      ? record.published_grade_level || assignedClass?.grade_level
+                      : assignedClass?.grade_level;
+                    const section = isPublished
+                      ? record.published_section || assignedClass?.section
+                      : assignedClass?.section;
+                    const subjectName = subjectOptions.find(
+                      (subject) => subject.id === record.subject_id,
+                    )?.name;
+                    return (
+                      <React.Fragment key={record.id}>
+                      <tr>
+                        <td data-label="Quiz">
+                          <strong>{title}</strong>
+                          {description && <small>{description}</small>}
+                        </td>
+                        <td data-label="Subject">{subjectName || "—"}</td>
+                        <td data-label="Assignment">
+                          {gradeLevel
+                            ? `${gradeLevel}${section ? ` · Section ${section}` : ""}`
+                            : "—"}
+                        </td>
+                        <td data-label="Updated">
+                          {formatDraftDate(record.updated_at || record.created_at)}
+                        </td>
+                        <td data-label="Status">
+                          <span className={`quiz-record-status status-${record.status}`}>
+                            {isPublished ? "Published" : "Draft"}
+                          </span>
+                          {isPublished && record.availability_status && (
+                            <small className="quiz-record-availability">
+                              {record.availability_status}
+                            </small>
+                          )}
+                        </td>
+                        <td data-label="Actions" className="quiz-record-row-actions">
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            disabled={Boolean(deletingDraftId)}
+                            onClick={() => openSavedDraft(record)}
+                          >
+                            Open
+                          </button>
+                          {isPublished ? (
+                            <>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => setSelectedPublishedQuiz(record)}
+                              >
+                                View Results
+                              </button>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                disabled={Boolean(unpublishingQuizId)}
+                                onClick={() => handleUnpublish(record)}
+                              >
+                                Unpublish
+                              </button>
+                              <button
+                                type="button"
+                                className="quiz-record-remove"
+                                aria-label={`Remove ${title} (published quizzes cannot be removed)`}
+                                title="Published quizzes cannot be removed"
+                                disabled
+                              >
+                                <svg viewBox="0 0 16 16" aria-hidden="true">
+                                  <path d="m4 4 8 8m0-8-8 8" />
+                                </svg>
+                              </button>
+                            </>
+                          ) : record.delivery_mode === "realtime" ? (
+                            <>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                disabled={Boolean(hostingQuizId) || !record.questions?.length}
+                                onClick={() => handleHostRealtimeQuiz(record)}
+                              >
+                                {hostingQuizId === record.id ? "Creating room..." : "Host live quiz"}
+                              </button>
+                              <button type="button" className="secondary-button" onClick={() => loadRealtimeHistory(record)}>
+                                Session history
+                              </button>
+                              <button
+                                type="button"
+                                className="quiz-record-remove"
+                                aria-label={`Remove quiz ${title}`}
+                                title="Remove quiz"
+                                disabled={Boolean(deletingDraftId)}
+                                onClick={() => handleDeleteDraft(record)}
+                              >
+                                <svg viewBox="0 0 16 16" aria-hidden="true">
+                                  <path d="m4 4 8 8m0-8-8 8" />
+                                </svg>
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                disabled={Boolean(deletingDraftId)}
+                                onClick={() => openPublishForm(record)}
+                              >
+                                Publish Quiz
+                              </button>
+                              <button
+                                type="button"
+                                className="quiz-record-remove"
+                                aria-label={`Remove quiz ${title}`}
+                                title="Remove quiz"
+                                disabled={Boolean(deletingDraftId)}
+                                onClick={() => handleDeleteDraft(record)}
+                              >
+                                <svg viewBox="0 0 16 16" aria-hidden="true">
+                                  <path d="m4 4 8 8m0-8-8 8" />
+                                </svg>
+                              </button>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    {record.delivery_mode === "realtime" && realtimeHistory[record.id] && (
+                      <tr key={`${record.id}-realtime-history`}>
+                        <td colSpan="6">
+                          {historyError && <p className="quiz-form-message error" role="alert">{historyError}</p>}
+                          <strong>Completed Realtime sessions</strong>
+                          {realtimeHistory[record.id].length ? <ul>{realtimeHistory[record.id].map((item) => <li key={item.session_id}>
+                            {item.title} · {item.status} · {item.participant_count} participants · {formatDraftDate(item.completed_at)}{" "}
+                            <button type="button" className="secondary-button" onClick={() => setRealtimeHostSession({ session_id: item.session_id, quiz_id: item.quiz_id, title: item.title, status: item.status, participant_count: item.participant_count })}>View results</button>
+                          </li>)}</ul> : <p>No completed Realtime sessions.</p>}
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
           </div>
-          <DraftReview
-            mode="review"
-            draft={draft}
-            lesson={selectedLesson}
-            setDraft={setDraft}
-            user={user}
-            onSaved={() => loadQuizDrafts(user)}
-            onAddQuestion={handleAddQuestion}
-            onDeleteQuestion={handleDeleteQuestion}
-            onMoveQuestion={handleMoveQuestion}
-          />
-        </section>
-      )}
 
-      <section className="quiz-saved-drafts" aria-labelledby="quiz-saved-drafts-title">
-        <div className="quiz-panel-heading">
-          <h3 id="quiz-saved-drafts-title">My Quiz Drafts</h3>
-          <p>Reopen a saved draft to continue reviewing or editing it.</p>
-        </div>
-
-        {deleteDraftSuccess && (
-          <p className="quiz-form-message success" role="status">
-            {deleteDraftSuccess}
-          </p>
-        )}
-        {deleteDraftError && (
-          <p className="quiz-form-message error" role="alert">
-            {deleteDraftError}
-          </p>
-        )}
-
-        {quizDraftsLoading && (
-          <p className="quiz-loading-message" role="status">
-            Loading your quiz drafts...
-          </p>
-        )}
-
-        {quizDraftsError && (
-          <div className="quiz-form-message error" role="alert">
-            {quizDraftsError}
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => loadQuizDrafts(user)}
-            >
-              Retry
-            </button>
-          </div>
-        )}
-
-        {!quizDraftsLoading && !quizDraftsError && quizDrafts.length === 0 && (
-          <p className="quiz-empty-message" role="status">
-            You have no saved quiz drafts yet.
-          </p>
-        )}
-
-        {!quizDraftsLoading && quizDrafts.length > 0 && (
-          <ul className="quiz-draft-list">
-            {quizDrafts.map((savedDraft) => {
-              const lesson = lessons.find((item) => item.id === savedDraft.lesson_id);
-              const isSelected = draft?.id === savedDraft.id;
-              return (
-                <li className="quiz-draft-list-item" key={savedDraft.id}>
-                  <div>
-                    <h4>{savedDraft.title}</h4>
-                    <p>Lesson: {lesson?.title || savedDraft.lesson_id}</p>
-                    <p>
-                      Updated:{" "}
-                      {formatDraftDate(savedDraft.updated_at || savedDraft.created_at)}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    className={isSelected ? "secondary-button" : "primary-button"}
-                    aria-pressed={isSelected}
-                    disabled={Boolean(deletingDraftId)}
-                    onClick={() => openSavedDraft(savedDraft)}
-                  >
-                    {isSelected ? "Draft open" : "Reopen draft"}
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    disabled={Boolean(deletingDraftId)}
-                    onClick={() => openPublishForm(savedDraft)}
-                  >
-                    Publish Quiz
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button quiz-delete-draft-button"
-                    disabled={Boolean(deletingDraftId)}
-                    onClick={() => handleDeleteDraft(savedDraft)}
-                  >
-                    {deletingDraftId === savedDraft.id ? "Removing..." : "Remove"}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
-
-      {publishSuccess && (
-        <p className="quiz-form-message success" role="status">
-          {publishSuccess}
-        </p>
-      )}
-
-      <section className="quiz-saved-drafts" aria-labelledby="published-quizzes-title">
-        <div className="quiz-panel-heading">
-          <h3 id="published-quizzes-title">Published Quizzes</h3>
-          <p>Review the target class and scheduled availability of your published quizzes.</p>
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => loadPublishedQuizzes(user)}
-            disabled={publishedQuizzesLoading}
-          >
-            {publishedQuizzesLoading ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-        {teacherClassesError && (
-          <p className="quiz-form-message error" role="alert">{teacherClassesError}</p>
-        )}
-        {publishedQuizzesLoading ? (
-          <p className="quiz-loading-message" role="status">Loading published quizzes...</p>
-        ) : publishedQuizzesError ? (
-          <div className="quiz-form-message error" role="alert">
-            {publishedQuizzesError}
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => loadPublishedQuizzes(user)}
-            >
-              Retry
-            </button>
-          </div>
-        ) : publishedQuizzes.length === 0 ? (
-          <p className="quiz-empty-message">You have no published quizzes yet.</p>
-        ) : (
-          <ul className="quiz-draft-list">
-            {publishedQuizzes.map((publishedQuiz) => (
-              <li className="quiz-draft-list-item" key={publishedQuiz.id}>
-                <div>
-                  <h4>{publishedQuiz.published_title || publishedQuiz.title}</h4>
-                  <p>
-                    Target: {publishedQuiz.published_grade_level || "Unknown"} —{" "}
-                    {publishedQuiz.published_section || "Unknown"}
-                  </p>
-                  <p>Status: {publishedQuiz.availability_status || "Closed"}</p>
-                  <p>Opens: {formatPhilippineDate(publishedQuiz.opening_at)}</p>
-                  <p>Closes: {formatPhilippineDate(publishedQuiz.closing_at)}</p>
-                </div>
-                <span className="quiz-draft-status">
-                  {publishedQuiz.availability_status || "Closed"}
-                </span>
+          <footer className="quiz-records-pagination">
+            <span>
+              Showing {filteredQuizRecords.length ? recordStartIndex + 1 : 0}–
+              {Math.min(recordStartIndex + QUIZ_RECORDS_PAGE_SIZE, filteredQuizRecords.length)} of{" "}
+              {filteredQuizRecords.length} records
+            </span>
+            <nav aria-label="Quiz records pagination">
+              <button
+                type="button"
+                className="secondary-button"
+                aria-label="Previous page"
+                title="Previous page"
+                disabled={currentRecordsPage <= 1 || totalRecordPages === 0}
+                onClick={() => setRecordsPage(currentRecordsPage - 1)}
+              >
+                Previous
+              </button>
+              {visiblePageNumbers.length > 0 ? visiblePageNumbers.map((pageNumber) => (
                 <button
                   type="button"
-                  className="secondary-button"
-                  onClick={() => setSelectedPublishedQuiz(publishedQuiz)}
+                  key={pageNumber}
+                  className={pageNumber === currentRecordsPage ? "active" : ""}
+                  aria-label={`Page ${pageNumber}`}
+                  aria-current={pageNumber === currentRecordsPage ? "page" : undefined}
+                  onClick={() => setRecordsPage(pageNumber)}
                 >
-                  View Results
+                  {pageNumber}
                 </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+              )) : (
+                <button type="button" className="active" aria-current="page" disabled>
+                  1
+                </button>
+              )}
+              <button
+                type="button"
+                className="secondary-button"
+                aria-label="Next page"
+                title="Next page"
+                disabled={currentRecordsPage >= totalRecordPages}
+                onClick={() => setRecordsPage(currentRecordsPage + 1)}
+              >
+                Next
+              </button>
+            </nav>
+          </footer>
+        </section>
+      )}
+        </section>
+      </div>
 
       {publishDraft && (
         <div className="quiz-publish-overlay">

@@ -18,6 +18,7 @@ NonEmptyText = Annotated[
 
 QuestionType = Literal["multiple_choice", "true_false", "identification", "essay"]
 QuizDifficulty = Literal["easy", "medium", "hard"]
+QuizDeliveryMode = Literal["assignment", "realtime"]
 QUESTION_TYPES: tuple[QuestionType, ...] = (
     "multiple_choice",
     "true_false",
@@ -232,9 +233,21 @@ class QuizDraft(BaseModel):
     title: NonEmptyText
     description: str | None = None
     student_instructions: str | None = None
+    delivery_mode: QuizDeliveryMode = "assignment"
     time_limit_minutes: int | None = Field(default=None, ge=1)
     passing_score_percentage: int = Field(default=70, ge=0, le=100)
+    max_attempts: int = Field(default=1, ge=1, le=5)
     difficulty: QuizDifficulty = "medium"
+    results_released: bool = False
+    answer_key_released: bool = False
+    question_timer_seconds: int = Field(default=20, ge=5, le=300)
+    max_participants: int | None = Field(default=None, ge=1)
+    randomize_questions: bool = False
+    randomize_answers: bool = False
+    display_leaderboard: bool = False
+    show_correct_answers: bool = False
+    allow_late_joining: bool = False
+    auto_advance: bool = False
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
     status: QuizDraftStatus = "draft"
@@ -259,9 +272,19 @@ class QuizDraftUpdateRequest(BaseModel):
     title: NonEmptyText | None = None
     description: str | None = None
     student_instructions: str | None = None
+    delivery_mode: QuizDeliveryMode | None = None
     time_limit_minutes: int | None = Field(default=None, ge=1)
     passing_score_percentage: int | None = Field(default=None, ge=0, le=100)
+    max_attempts: int | None = Field(default=None, ge=1, le=5)
     difficulty: QuizDifficulty | None = None
+    question_timer_seconds: int | None = Field(default=None, ge=5, le=300)
+    max_participants: int | None = Field(default=None, ge=1)
+    randomize_questions: bool | None = None
+    randomize_answers: bool | None = None
+    display_leaderboard: bool | None = None
+    show_correct_answers: bool | None = None
+    allow_late_joining: bool | None = None
+    auto_advance: bool | None = None
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
     questions: list[GeneratedQuestion] | None = None
@@ -292,8 +315,31 @@ class QuizDraftCreateRequest(BaseModel):
     title: NonEmptyText
     description: str | None = None
     student_instructions: str | None = None
+    delivery_mode: QuizDeliveryMode = "assignment"
     time_limit_minutes: int | None = Field(default=None, ge=1)
     passing_score_percentage: int = Field(default=70, ge=0, le=100)
+    max_attempts: int = Field(default=1, ge=1, le=5)
+    question_timer_seconds: int = Field(default=20, ge=5, le=300)
+    max_participants: int | None = Field(default=None, ge=1)
+    randomize_questions: bool = False
+    randomize_answers: bool = False
+    display_leaderboard: bool = False
+    show_correct_answers: bool = False
+    allow_late_joining: bool = False
+    auto_advance: bool = False
+
+
+class QuizResultVisibilityUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    results_released: bool
+    answer_key_released: bool
+
+    @model_validator(mode="after")
+    def validate_answer_key_release(self) -> "QuizResultVisibilityUpdateRequest":
+        if self.answer_key_released and not self.results_released:
+            raise ValueError("Answer keys can only be released with quiz results.")
+        return self
 
 
 class PublishQuizRequest(BaseModel):

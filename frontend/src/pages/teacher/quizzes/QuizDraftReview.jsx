@@ -82,7 +82,6 @@ function Evidence({ evidence, lesson }) {
 
   return (
     <div className="quiz-evidence">
-      <h5>Lesson evidence</h5>
       <blockquote>{evidence.quote}</blockquote>
       <p>
         Source: <strong>{lesson?.title || "Selected lesson"}</strong>, {sourceReference}.
@@ -103,6 +102,7 @@ function QuestionReview({
   previewMode,
   onDeleteQuestion,
   onMoveQuestion,
+  compactSettings,
 }) {
   const number = index + 1;
   const edit = (field, value) => {
@@ -112,6 +112,89 @@ function QuestionReview({
     }
     updateQuestion(setDraft, index, field, value);
   };
+  const editFields = (fields) => {
+    if (readOnly) return;
+    onEdit?.();
+    setDraft((current) => ({
+      ...current,
+      questions: current.questions.map((currentQuestion, questionIndex) =>
+        questionIndex === index
+          ? { ...currentQuestion, ...fields }
+          : currentQuestion,
+      ),
+    }));
+  };
+  const validationStatus = validation?.status || "needs_review";
+  const validationLabel = {
+    passed: "Checks passed",
+    needs_review: "Needs review",
+    failed: "Has issue",
+  }[validationStatus] || "Needs review";
+  const questionSettings = (
+    <>
+      {question.explanation !== undefined && (
+        <section className="quiz-editor-section">
+          <h5>Explanation</h5>
+          <label className="quiz-edit-field">
+            Teacher explanation
+            <textarea
+              aria-label={`Question ${number} explanation`}
+              rows="2"
+              value={question.explanation}
+              disabled={readOnly}
+              onChange={(event) => edit("explanation", event.target.value)}
+            />
+          </label>
+        </section>
+      )}
+
+      <section className="quiz-editor-section quiz-editor-evidence">
+        <h5>Lesson Evidence</h5>
+        {lesson?.content?.blocks?.length > 0 ? (
+          <label className="quiz-edit-field">
+            Source lesson: {lesson.title}
+            <select
+              aria-label={`Question ${number} evidence block`}
+              value={question.evidence?.block_index ?? ""}
+              disabled={readOnly}
+              onChange={(event) => {
+                const blockIndex = Number(event.target.value);
+                const block = lesson.content.blocks[blockIndex];
+                edit("evidence", {
+                  ...question.evidence,
+                  block_index: blockIndex,
+                  quote: lessonBlockText(block),
+                });
+              }}
+            >
+              {lesson.content.blocks.map((block, blockIndex) => (
+                <option value={blockIndex} key={blockIndex}>
+                  Block {blockIndex + 1}: {lessonBlockText(block).slice(0, 70)}
+                </option>
+              ))}
+            </select>
+            <textarea
+              aria-label={`Question ${number} evidence quote`}
+              rows="3"
+              value={question.evidence?.quote ?? ""}
+              disabled={readOnly}
+              onChange={(event) =>
+                edit("evidence", {
+                  ...question.evidence,
+                  quote: event.target.value,
+                })
+              }
+            />
+            <span className="quiz-help-text">
+              Evidence must quote the selected lesson block exactly.
+            </span>
+          </label>
+        ) : (
+          <Evidence evidence={question.evidence} lesson={lesson} />
+        )}
+      </section>
+    </>
+  );
 
   return (
     <article className="quiz-question-card">
@@ -173,77 +256,102 @@ function QuestionReview({
       ) : (
       <>
       {validation && (
-        <p className="quiz-question-validation">
-          Question validation: <strong>{validation.status}</strong>
-          {" · "}Schema: <strong>{validation.schema_valid ? "passed" : "not passed"}</strong>
-          {" · "}Evidence: <strong>{validation.evidence_supported}</strong>
-          {" · "}Answer check: <strong>{validation.answer_correct}</strong>
-        </p>
+        <details className={`quiz-question-validation status-${validationStatus}`}>
+          <summary>
+            <strong>{validationLabel}</strong>
+            <span>Validation details</span>
+          </summary>
+          <p>
+            Question validation: <strong>{validation.status}</strong>
+            {" · "}Schema: <strong>{validation.schema_valid ? "passed" : "not passed"}</strong>
+            {" · "}Evidence: <strong>{validation.evidence_supported}</strong>
+            {" · "}Answer check: <strong>{validation.answer_correct}</strong>
+          </p>
+        </details>
       )}
 
-      <label className="quiz-edit-field">
-        Question text
-        <textarea
-          aria-label={`Question ${number} text`}
-          rows="3"
-          value={question.prompt}
-          disabled={readOnly}
-          onChange={(event) => edit("prompt", event.target.value)}
-        />
-      </label>
+      <section className="quiz-editor-section">
+        <h5>Question</h5>
+        <label className="quiz-edit-field">
+          Question text
+          <textarea
+            aria-label={`Question ${number} text`}
+            rows="3"
+            value={question.prompt}
+            disabled={readOnly}
+            onChange={(event) => edit("prompt", event.target.value)}
+          />
+        </label>
+      </section>
 
       {question.type === "multiple_choice" && (
-        <div className="quiz-question-fields">
+        <section className="quiz-editor-section">
           <fieldset className="quiz-options">
-            <legend>Answer options</legend>
+            <legend>Answers</legend>
             {question.options.map((option, optionIndex) => (
-              <label className="quiz-edit-field" key={optionIndex}>
-                Option {optionIndex + 1}
-                <input
-                  aria-label={`Question ${number} option ${optionIndex + 1}`}
-                  value={option}
-                  disabled={readOnly}
-                  onChange={(event) =>
-                    edit(
-                      "options",
-                      question.options.map((current, currentIndex) =>
+              <div
+                className={`quiz-answer-option${question.correct_answer === option ? " is-correct" : ""}`}
+                key={optionIndex}
+              >
+                <label className="quiz-edit-field">
+                  Option {String.fromCharCode(65 + optionIndex)}
+                  <input
+                    aria-label={`Question ${number} option ${optionIndex + 1}`}
+                    value={option}
+                    disabled={readOnly}
+                    onChange={(event) => {
+                      const nextOptions = question.options.map((current, currentIndex) =>
                         currentIndex === optionIndex ? event.target.value : current,
-                      ),
-                    )
-                  }
-                />
-              </label>
+                      );
+                      if (question.correct_answer === option) {
+                        editFields({
+                          options: nextOptions,
+                          correct_answer: event.target.value,
+                        });
+                      } else {
+                        edit("options", nextOptions);
+                      }
+                    }}
+                  />
+                </label>
+                <label className="quiz-mark-correct">
+                  <input
+                    type="radio"
+                    name={`question-${number}-correct-answer`}
+                    aria-label={`Mark option ${String.fromCharCode(65 + optionIndex)} correct for question ${number}`}
+                    checked={question.correct_answer === option}
+                    disabled={readOnly}
+                    onChange={() => edit("correct_answer", option)}
+                  />
+                  <span>Correct</span>
+                </label>
+              </div>
             ))}
           </fieldset>
-          <label className="quiz-edit-field">
-            Correct answer
-            <input
-              aria-label={`Question ${number} correct answer`}
-              value={question.correct_answer}
-              disabled={readOnly}
-              onChange={(event) => edit("correct_answer", event.target.value)}
-            />
-          </label>
-        </div>
+        </section>
       )}
 
       {question.type === "true_false" && (
-        <label className="quiz-edit-field">
-          Correct answer
-          <select
-            aria-label={`Question ${number} correct answer`}
-            value={String(question.correct_answer)}
-            disabled={readOnly}
-            onChange={(event) => edit("correct_answer", event.target.value === "true")}
-          >
-            <option value="true">True</option>
-            <option value="false">False</option>
-          </select>
-        </label>
+        <section className="quiz-editor-section">
+          <h5>Answers</h5>
+          <label className="quiz-edit-field">
+            Correct answer
+            <select
+              aria-label={`Question ${number} correct answer`}
+              value={String(question.correct_answer)}
+              disabled={readOnly}
+              onChange={(event) => edit("correct_answer", event.target.value === "true")}
+            >
+              <option value="true">True</option>
+              <option value="false">False</option>
+            </select>
+          </label>
+        </section>
       )}
 
       {question.type === "identification" && (
-        <>
+        <section className="quiz-editor-section">
+          <h5>Answers</h5>
           <label className="quiz-edit-field">
             Correct answer
             <input
@@ -270,11 +378,12 @@ function QuestionReview({
               }
             />
           </label>
-        </>
+        </section>
       )}
 
       {question.type === "essay" && (
-        <>
+        <section className="quiz-editor-section">
+          <h5>Answers and rubric</h5>
           <fieldset className="quiz-rubric">
             <legend>Rubric</legend>
             {(question.rubric ?? []).map((item, rubricIndex) => (
@@ -315,63 +424,16 @@ function QuestionReview({
               onChange={(event) => edit("sample_solution", event.target.value)}
             />
           </label>
-        </>
+        </section>
       )}
 
-      {question.explanation !== undefined && (
-        <label className="quiz-edit-field">
-          Teacher explanation
-          <textarea
-            aria-label={`Question ${number} explanation`}
-            rows="2"
-            value={question.explanation}
-            disabled={readOnly}
-            onChange={(event) => edit("explanation", event.target.value)}
-          />
-        </label>
-      )}
-
-      {lesson?.content?.blocks?.length > 0 ? (
-        <label className="quiz-edit-field">
-          Lesson evidence
-          <select
-            aria-label={`Question ${number} evidence block`}
-            value={question.evidence?.block_index ?? ""}
-            disabled={readOnly}
-            onChange={(event) => {
-              const blockIndex = Number(event.target.value);
-              const block = lesson.content.blocks[blockIndex];
-              edit("evidence", {
-                ...question.evidence,
-                block_index: blockIndex,
-                quote: lessonBlockText(block),
-              });
-            }}
-          >
-            {lesson.content.blocks.map((block, blockIndex) => (
-              <option value={blockIndex} key={blockIndex}>
-                Block {blockIndex + 1}: {lessonBlockText(block).slice(0, 70)}
-              </option>
-            ))}
-          </select>
-          <textarea
-            aria-label={`Question ${number} evidence quote`}
-            rows="3"
-            value={question.evidence?.quote ?? ""}
-            disabled={readOnly}
-            onChange={(event) =>
-              edit("evidence", {
-                ...question.evidence,
-                quote: event.target.value,
-              })
-            }
-          />
-          <span className="quiz-help-text">
-            Evidence must quote the selected lesson block exactly.
-          </span>
-        </label>
+      {compactSettings ? (
+        <details className="quiz-question-settings">
+          <summary>Explanation and lesson evidence</summary>
+          {questionSettings}
+        </details>
       ) : (
-        <Evidence evidence={question.evidence} lesson={lesson} />
+        questionSettings
       )}
       </>
       )}
@@ -391,6 +453,8 @@ export default function DraftReview({
   onAddQuestion,
   onDeleteQuestion,
   onMoveQuestion,
+  reviewNoticeDismissed,
+  onDismissReviewNotice,
 }) {
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState("");
@@ -398,11 +462,22 @@ export default function DraftReview({
   const [isDirty, setIsDirty] = useState(false);
   const [autoSaveStatus, setAutoSaveStatus] = useState("saved");
   const [previewMode, setPreviewMode] = useState(false);
+  const [locallyDismissedNoticeDraftId, setLocallyDismissedNoticeDraftId] = useState(null);
   const saveLockRef = useRef(false);
   const revisionRef = useRef(0);
 
   const isPublished = draft?.status === "published";
   const activeUser = user || auth?.currentUser;
+  const isReviewNoticeDismissed =
+    reviewNoticeDismissed ??
+    Boolean(draft?.id && locallyDismissedNoticeDraftId === draft.id);
+  const dismissReviewNotice = () => {
+    if (onDismissReviewNotice) {
+      onDismissReviewNotice();
+    } else if (draft?.id) {
+      setLocallyDismissedNoticeDraftId(draft.id);
+    }
+  };
   const markDirty = () => {
     revisionRef.current += 1;
     setIsDirty(true);
@@ -518,8 +593,16 @@ export default function DraftReview({
     onAddQuestion?.(type);
   };
   const deleteQuestion = (index) => {
+    if (
+      isPublished ||
+      previewMode ||
+      !onDeleteQuestion ||
+      !window.confirm(`Delete question ${index + 1}? This cannot be undone.`)
+    ) {
+      return;
+    }
     markDirty();
-    onDeleteQuestion?.(index);
+    onDeleteQuestion(index);
   };
   const moveQuestion = (index, direction) => {
     markDirty();
@@ -534,22 +617,43 @@ export default function DraftReview({
       question_index: questionReport.question_index,
     })),
   );
+  const questionsNeedingReview = draft.questions.reduce((count, _, index) => {
+    const questionReport = report?.question_reports?.find(
+      (item) => item.question_index === index,
+    );
+    return count + (questionReport?.status === "passed" ? 0 : 1);
+  }, 0);
+  const validationSummary = report?.status === "passed" && report.is_valid
+    ? "All validation checks passed"
+    : report?.status === "failed"
+      ? "Validation issues found"
+      : report
+        ? "Some checks need review"
+        : "Validation has not run";
 
   return (
-    <section className={`quiz-draft-review quiz-draft-review-${mode}`} aria-labelledby="quiz-draft-title">
+    <section
+      className={`quiz-draft-review quiz-draft-review-${mode}${previewMode ? " is-preview" : ""}`}
+      aria-labelledby={mode === "maker" ? undefined : "quiz-draft-title"}
+      aria-label={
+        mode === "maker"
+          ? previewMode
+            ? "Student preview"
+            : "Quiz question editor"
+          : undefined
+      }
+    >
       <header className="quiz-draft-header">
-        <div>
-          <p className="quiz-eyebrow">{mode === "maker" ? "Quiz maker" : "Quiz draft"}</p>
-          <h3 id="quiz-draft-title">{draft.title}</h3>
-          <p>
-            Status:{" "}
-            <strong>
-              {isPublished ? "Published" : "Draft — teacher review required"}
-            </strong>
-          </p>
-        </div>
+        {mode !== "maker" && (
+          <div>
+            <p className="quiz-eyebrow">Quiz draft</p>
+            <h3 id="quiz-draft-title">{draft.title}</h3>
+          </div>
+        )}
         <div className="quiz-draft-header-actions">
-          <span className="quiz-draft-status">{isPublished ? "Published" : "Draft"}</span>
+          {mode !== "maker" && (
+            <span className="quiz-draft-status">{isPublished ? "Published" : "Draft"}</span>
+          )}
           {!isPublished && (
             <span className={`quiz-autosave-status status-${autoSaveStatus}`} role="status">
               {autoSaveStatus === "pending"
@@ -561,16 +665,6 @@ export default function DraftReview({
                     : "All changes saved"}
             </span>
           )}
-          {mode === "review" && (
-            <button
-              type="button"
-              className="secondary-button"
-              aria-pressed={previewMode}
-              onClick={() => setPreviewMode((current) => !current)}
-            >
-              {previewMode ? "Exit student preview" : "Student preview"}
-            </button>
-          )}
           <button
             type="button"
             className="primary-button quiz-save-button"
@@ -579,6 +673,16 @@ export default function DraftReview({
           >
             {isSaving ? "Saving draft..." : "Save Draft"}
           </button>
+          {mode === "maker" && (
+            <button
+              type="button"
+              className="secondary-button quiz-student-preview-toggle"
+              aria-pressed={previewMode}
+              onClick={() => setPreviewMode((current) => !current)}
+            >
+              {previewMode ? "Exit Student Preview" : "Student Preview"}
+            </button>
+          )}
         </div>
       </header>
 
@@ -598,11 +702,43 @@ export default function DraftReview({
         </p>
       )}
 
-      <div className="quiz-review-notice" role="note">
-        {isPublished
-          ? "This quiz has been published and is read-only."
-          : "Review every question before using it with students. This draft is not approved or published."}
-      </div>
+      {!previewMode && (isPublished || !isReviewNoticeDismissed) && (
+        <div className="quiz-review-notice" role="note">
+          {!isPublished && (
+            <button
+              type="button"
+              className="quiz-review-notice-dismiss"
+              aria-label="Dismiss draft review notice"
+              title="Dismiss draft review notice"
+              onClick={dismissReviewNotice}
+            >
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeWidth="1.7"
+              >
+                <path d="m4 4 8 8m0-8-8 8" />
+              </svg>
+            </button>
+          )}
+          {isPublished ? (
+            "This quiz has been published and is read-only."
+          ) : (
+            <>
+              <strong>Draft — teacher review required</strong>
+              <span>Review every question before using it with students. Validation checks do not approve a draft.</span>
+              <span>
+                {report
+                  ? `${questionsNeedingReview} ${questionsNeedingReview === 1 ? "question needs" : "questions need"} validation review.`
+                  : "Validation checks have not run yet."}
+              </span>
+            </>
+          )}
+        </div>
+      )}
 
       {previewMode ? (
         <div className="quiz-preview-metadata">
@@ -617,7 +753,7 @@ export default function DraftReview({
             {" · "}Passing score: {draft.passing_score_percentage ?? 70}%
           </p>
         </div>
-      ) : (
+      ) : mode !== "maker" && (
       <div className="quiz-draft-metadata-fields">
         <label className="quiz-edit-field">
           Quiz title
@@ -706,57 +842,103 @@ export default function DraftReview({
       </div>
       )}
 
-      {!previewMode && (
-      <section className="quiz-validation" aria-label="Validation results">
-        <h4>Validation results</h4>
-        <p>
-          Overall: <strong>{report?.status || "not yet checked"}</strong>
-          {" · "}Valid: <strong>{report?.is_valid ? "Yes" : "No"}</strong>
-          {" · "}Grounding: <strong>{report?.grounding_passed ? "Passed" : "Not passed"}</strong>
-          {" · "}Answer checks:{" "}
-          <strong>{report?.correctness_passed ? "Passed" : "Not passed"}</strong>
-        </p>
-        <ValidationIssues issues={generalIssues} />
-        {questionIssues.map((issue, index) => (
-          <p className={`quiz-issue quiz-issue-${issue.severity}`} key={`question-issue-${index}`}>
-            Question {issue.question_index + 1}: {issue.message}
-          </p>
-        ))}
-        {generalIssues.length === 0 && questionIssues.length === 0 && (
-          <p>No warnings or issues were reported.</p>
-        )}
-      </section>
-      )}
-
-      {mode === "maker" && draft.questions.length > 0 && (
-        <nav className="quiz-question-navigator" aria-label="Question navigator">
-          {draft.questions.map((question, index) => {
-            const questionReport = report?.question_reports?.find(
-              (item) => item.question_index === index,
-            );
-            const status = questionReport?.status || "needs_review";
-            return (
-              <button
-                type="button"
-                key={`${index}-${question.type}`}
-                className={index === activeQuestionIndex ? "active" : ""}
-                aria-pressed={index === activeQuestionIndex}
-                onClick={() => setActiveQuestionIndex?.(index)}
-              >
-                <span>Q{index + 1}</span>
-                <small>{status === "passed" ? "Complete" : "Needs review"}</small>
-              </button>
-            );
-          })}
-        </nav>
+      {mode === "maker" && !previewMode && (
+        <div className="quiz-question-controls">
+          {draft.questions.length > 0 && (
+            <nav className="quiz-question-navigator" aria-label="Question navigator">
+              {draft.questions.map((question, index) => {
+                const questionReport = report?.question_reports?.find(
+                  (item) => item.question_index === index,
+                );
+                const status = questionReport?.status || "needs_review";
+                const statusLabel = status === "passed"
+                  ? "Checks passed"
+                  : status === "failed"
+                    ? "Has issue"
+                    : "Needs review";
+                return (
+                  <div
+                    className="quiz-question-nav-item"
+                    key={`${index}-${question.type}`}
+                  >
+                    <button
+                      type="button"
+                      className={`quiz-question-nav-select${index === activeQuestionIndex ? " active" : ""}`}
+                      aria-label={`Question ${index + 1}, ${statusLabel}`}
+                      aria-current={index === activeQuestionIndex ? "step" : undefined}
+                      aria-pressed={index === activeQuestionIndex}
+                      onClick={() => setActiveQuestionIndex?.(index)}
+                    >
+                      <span className="quiz-question-nav-number">Q{index + 1}</span>
+                      <span className="quiz-question-nav-details">
+                        <span className="quiz-question-nav-type">
+                          {question.type.replaceAll("_", " ")}
+                        </span>
+                        <small>{statusLabel}</small>
+                      </span>
+                    </button>
+                    {!previewMode && !isPublished && onDeleteQuestion && (
+                      <button
+                        type="button"
+                        className="quiz-question-nav-delete"
+                        aria-label={`Delete question ${index + 1}`}
+                        title={`Delete question ${index + 1}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          deleteQuestion(index);
+                        }}
+                      >
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeLinecap="round"
+                          strokeWidth="1.7"
+                        >
+                          <path d="m4 4 8 8m0-8-8 8" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </nav>
+          )}
+          {!previewMode && onAddQuestion && (
+            <details className="quiz-add-question">
+              <summary>
+                <span aria-hidden="true">+</span> Add question
+              </summary>
+              <div className="quiz-add-question-menu">
+                <button type="button" onClick={() => addQuestion("multiple_choice")}>
+                  Multiple choice
+                </button>
+                <button type="button" onClick={() => addQuestion("true_false")}>
+                  True/false
+                </button>
+                <button type="button" onClick={() => addQuestion("identification")}>
+                  Identification
+                </button>
+                {draft.delivery_mode !== "realtime" && (
+                  <button type="button" onClick={() => addQuestion("essay")}>
+                    Essay
+                  </button>
+                )}
+              </div>
+            </details>
+          )}
+        </div>
       )}
 
       <div className="quiz-question-list">
-        {(mode === "maker"
+        {(mode === "maker" && !previewMode
           ? draft.questions.slice(activeQuestionIndex, activeQuestionIndex + 1)
           : draft.questions
         ).map((question, listIndex) => {
-          const index = mode === "maker" ? activeQuestionIndex : listIndex;
+          const index = mode === "maker" && !previewMode
+            ? activeQuestionIndex
+            : listIndex;
           return (
           <QuestionReview
             index={index}
@@ -769,6 +951,7 @@ export default function DraftReview({
             onEdit={markDirty}
             onDeleteQuestion={mode === "review" && onDeleteQuestion ? deleteQuestion : undefined}
             onMoveQuestion={mode === "review" && onMoveQuestion ? moveQuestion : undefined}
+            compactSettings={mode === "maker"}
             validation={report?.question_reports?.find(
               (questionReport) => questionReport.question_index === index,
             )}
@@ -779,7 +962,7 @@ export default function DraftReview({
       {!previewMode && draft.questions.length === 0 && (
         <p className="quiz-empty-message">No questions yet. Add one manually or generate questions from the selected lesson.</p>
       )}
-      {!previewMode && onAddQuestion && (
+      {mode !== "maker" && !previewMode && onAddQuestion && (
         <div className="quiz-add-question-actions">
           <button type="button" className="secondary-button" onClick={() => addQuestion("multiple_choice")}>
             Add multiple-choice question
@@ -790,35 +973,38 @@ export default function DraftReview({
           <button type="button" className="secondary-button" onClick={() => addQuestion("identification")}>
             Add identification question
           </button>
-          <button type="button" className="secondary-button" onClick={() => addQuestion("essay")}>
-            Add essay question
-          </button>
+          {draft.delivery_mode !== "realtime" && (
+            <button type="button" className="secondary-button" onClick={() => addQuestion("essay")}>
+              Add essay question
+            </button>
+          )}
         </div>
       )}
-      {mode === "maker" && draft.questions.length > 0 && (
-        <div className="quiz-question-pagination">
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={activeQuestionIndex === 0}
-            onClick={() => setActiveQuestionIndex?.((current) => Math.max(0, current - 1))}
-          >
-            Previous question
-          </button>
-          <span>Question {activeQuestionIndex + 1} of {draft.questions.length}</span>
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={activeQuestionIndex >= draft.questions.length - 1}
-            onClick={() =>
-              setActiveQuestionIndex?.((current) =>
-                Math.min(draft.questions.length - 1, current + 1),
-              )
-            }
-          >
-            Next question
-          </button>
-        </div>
+      {!previewMode && (
+        <details className={`quiz-validation status-${report?.status || "unknown"}`}>
+          <summary>
+            <strong>{validationSummary}</strong>
+            <span>View validation details</span>
+          </summary>
+          <div className="quiz-validation-details">
+            <p>
+              Overall: <strong>{report?.status || "not yet checked"}</strong>
+              {" · "}Valid: <strong>{report?.is_valid ? "Yes" : "No"}</strong>
+              {" · "}Grounding: <strong>{report?.grounding_passed ? "Passed" : "Not passed"}</strong>
+              {" · "}Answer checks:{" "}
+              <strong>{report?.correctness_passed ? "Passed" : "Not passed"}</strong>
+            </p>
+            <ValidationIssues issues={generalIssues} />
+            {questionIssues.map((issue, index) => (
+              <p className={`quiz-issue quiz-issue-${issue.severity}`} key={`question-issue-${index}`}>
+                Question {issue.question_index + 1}: {issue.message}
+              </p>
+            ))}
+            {generalIssues.length === 0 && questionIssues.length === 0 && (
+              <p>No warnings or issues were reported.</p>
+            )}
+          </div>
+        </details>
       )}
     </section>
   );

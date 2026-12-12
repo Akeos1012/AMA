@@ -8,6 +8,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     Response,
     UploadFile,
     status,
@@ -70,6 +71,7 @@ from app.services.lesson_quiz_service import (
     list_quiz_drafts as list_quiz_drafts_service,
     list_published_quizzes as list_published_quizzes_service,
     publish_quiz as publish_quiz_service,
+    unpublish_quiz as unpublish_quiz_service,
     quiz_draft_response,
     update_quiz_draft as update_quiz_draft_service,
 )
@@ -393,3 +395,20 @@ def publish_quiz(
     database = get_database()
     validate_active_account(database, teacher_uid, "teacher")
     return publish_quiz_service(database, quiz_id, teacher_uid, body)
+
+
+@router.post("/quizzes/{quiz_id}/unpublish", response_model=QuizDraft)
+def unpublish_quiz(
+    quiz_id: str,
+    request: Request,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+) -> QuizDraft:
+    teacher_uid = require_role(decoded_token, "teacher")
+    database = get_database()
+    validate_active_account(database, teacher_uid, "teacher")
+    return unpublish_quiz_service(
+        database,
+        quiz_id,
+        teacher_uid,
+        request_id=getattr(request.state, "request_id", None),
+    )

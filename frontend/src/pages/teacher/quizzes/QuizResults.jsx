@@ -59,6 +59,12 @@ export default function QuizResults({ quiz, user, onBack }) {
   const [savingGrade, setSavingGrade] = useState(false);
   const [gradeMessage, setGradeMessage] = useState("");
   const [gradeError, setGradeError] = useState("");
+  const [selectedAttemptId, setSelectedAttemptId] = useState("");
+  const [resultsReleased, setResultsReleased] = useState(quiz.results_released === true);
+  const [answerKeyReleased, setAnswerKeyReleased] = useState(quiz.answer_key_released === true);
+  const [visibilitySaving, setVisibilitySaving] = useState(false);
+  const [visibilityMessage, setVisibilityMessage] = useState("");
+  const [visibilityError, setVisibilityError] = useState("");
   const detailRequestId = useRef(0);
 
   const loadResults = useCallback(async () => {
@@ -99,6 +105,7 @@ export default function QuizResults({ quiz, user, onBack }) {
     const requestId = detailRequestId.current + 1;
     detailRequestId.current = requestId;
     setSelectedUid(studentUid);
+    setSelectedAttemptId("");
     setDetail(null);
     setDetailError("");
     setGradeError("");
@@ -123,6 +130,7 @@ export default function QuizResults({ quiz, user, onBack }) {
       }
       if (detailRequestId.current !== requestId) return;
       setDetail(payload);
+      setSelectedAttemptId(payload.attempt_id || "");
       setRubricScores(
         Object.fromEntries(
           payload.questions
@@ -143,6 +151,81 @@ export default function QuizResults({ quiz, user, onBack }) {
     }
   };
 
+  const loadAttemptDetail = async (studentUid, attemptId) => {
+    setSelectedAttemptId(attemptId);
+    const requestId = detailRequestId.current + 1;
+    detailRequestId.current = requestId;
+    setSelectedUid(studentUid);
+    setDetail(null);
+    setDetailError("");
+    setDetailLoading(true);
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(quiz.id)}/results/${encodeURIComponent(studentUid)}?attempt_id=${encodeURIComponent(attemptId)}`,
+      );
+      if (!response.ok) {
+        const message = await responseError(response, "This attempt is no longer available.");
+        if (detailRequestId.current === requestId) setDetailError(message);
+        return;
+      }
+      const payload = await response.json();
+      if (!Array.isArray(payload?.questions)) {
+        throw new Error("The student results response was invalid.");
+      }
+      if (detailRequestId.current !== requestId) return;
+      setDetail(payload);
+      setRubricScores(
+        Object.fromEntries(
+          payload.questions
+            .filter((question) => question.question_type === "essay")
+            .map((question) => [
+              question.question_id,
+              question.rubric.map((criterion) => criterion.met === true),
+            ]),
+        ),
+      );
+    } catch (requestError) {
+      console.error("Could not load selected quiz attempt:", requestError);
+      if (detailRequestId.current === requestId) {
+        setDetailError("Unable to load this attempt. Please try again.");
+      }
+    } finally {
+      if (detailRequestId.current === requestId) setDetailLoading(false);
+    }
+  };
+
+  const saveVisibility = async () => {
+    if (visibilitySaving || (answerKeyReleased && !resultsReleased)) return;
+    setVisibilitySaving(true);
+    setVisibilityError("");
+    setVisibilityMessage("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/quizzes/${encodeURIComponent(quiz.id)}/results/visibility`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            results_released: resultsReleased,
+            answer_key_released: answerKeyReleased,
+          }),
+        },
+      );
+      if (!response.ok) {
+        setVisibilityError(await responseError(response, "Unable to update result visibility."));
+        return;
+      }
+      setVisibilityMessage("Student result visibility saved.");
+    } catch (requestError) {
+      console.error("Could not update quiz result visibility:", requestError);
+      setVisibilityError("Unable to update result visibility. Please try again.");
+    } finally {
+      setVisibilitySaving(false);
+    }
+  };
+
   const saveEssayGrades = async (event) => {
     event.preventDefault();
     if (!detail || savingGrade) return;
@@ -157,6 +240,7 @@ export default function QuizResults({ quiz, user, onBack }) {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            attempt_id: detail.attempt_id,
             essay_grades: detail.questions
               .filter((question) => question.question_type === "essay")
               .map((question) => ({
@@ -219,6 +303,39 @@ export default function QuizResults({ quiz, user, onBack }) {
         </button>
       </header>
 
+      <section className="quiz-results-visibility" aria-label="Student result visibility settings">
+        <label>
+          <input
+            type="checkbox"
+            checked={resultsReleased}
+            onChange={(event) => {
+              setResultsReleased(event.target.checked);
+              if (!event.target.checked) setAnswerKeyReleased(false);
+            }}
+          />
+          Release scores to students
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={answerKeyReleased}
+            disabled={!resultsReleased}
+            onChange={(event) => setAnswerKeyReleased(event.target.checked)}
+          />
+          Release correct answers and explanations
+        </label>
+        <button
+          type="button"
+          className="secondary-button"
+          disabled={visibilitySaving}
+          onClick={saveVisibility}
+        >
+          {visibilitySaving ? "Saving visibility..." : "Save visibility"}
+        </button>
+        {visibilityMessage && <span role="status">{visibilityMessage}</span>}
+        {visibilityError && <span role="alert">{visibilityError}</span>}
+      </section>
+
       {loading ? (
         <p className="quiz-loading-message" role="status">Loading quiz results...</p>
       ) : error ? (
@@ -248,6 +365,15 @@ export default function QuizResults({ quiz, user, onBack }) {
                       <div>
                         <strong>{student.name}</strong>
                         <span>{scoreLabel(student.score)}</span>
+                        {student.submitted && (
+                          <span>
+                            {student.attempt_count || 1} attempt
+                            {(student.attempt_count || 1) === 1 ? "" : "s"}
+                            {student.best_attempt_number
+                              ? ` · Best: attempt ${student.best_attempt_number}`
+                              : ""}
+                          </span>
+                        )}
                       </div>
                       {student.submitted ? (
                         <button
@@ -286,6 +412,25 @@ export default function QuizResults({ quiz, user, onBack }) {
                 )}
                 {detail && (
                   <>
+                    {detail.student.attempts?.length > 1 && (
+                      <label className="quiz-results-attempt-select">
+                        Attempt history
+                        <select
+                          aria-label="Select quiz attempt"
+                          value={selectedAttemptId || detail.attempt_id}
+                          onChange={(event) =>
+                            loadAttemptDetail(selectedUid, event.target.value)
+                          }
+                        >
+                          {detail.student.attempts.map((attempt) => (
+                            <option key={attempt.attempt_id} value={attempt.attempt_id}>
+                              Attempt {attempt.attempt_number}
+                              {attempt.attempt_id === detail.student.best_attempt_id ? " · Best" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                     <p className="quiz-results-final-score">
                       <strong>{detail.student.name}:</strong>{" "}
                       {scoreLabel(detail.student.score)}

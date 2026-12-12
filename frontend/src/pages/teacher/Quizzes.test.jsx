@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import TeacherQuizzes from "./Quizzes.jsx";
@@ -23,6 +23,7 @@ vi.mock("../../services/firebase.js", () => ({
 }));
 
 vi.mock("../../services/api.js", () => ({
+  API_BASE_URL: "",
   authenticatedFetch: (...args) => mocks.authenticatedFetch(...args),
 }));
 
@@ -140,8 +141,24 @@ function response(status, data) {
 function configureRequests({
   drafts = [],
   draftList,
+  lessonRecord = lesson,
   generation = response(201, draft),
   save = response(200, draft),
+  createDraft = response(201, setupDraft),
+  createRealtimeSession = response(201, {
+    session_id: "session-1",
+    quiz_id: "quiz-realtime",
+    title: "Live Science",
+    room_code: "ABC123",
+    status: "waiting",
+    participant_count: 0,
+    current_question_index: -1,
+    question_count: 1,
+    participants: [],
+    leaderboard: [],
+  }),
+  recoverRealtimeSession = response(404, { detail: "No recoverable Realtime session exists for this quiz." }),
+  realtimeSessionHistory = response(200, []),
   classes = [
     {
       id: "class-1",
@@ -164,18 +181,20 @@ function configureRequests({
   studentResult = response(404, { detail: "Not found" }),
   gradedResult = response(404, { detail: "Not found" }),
   publish = response(200, { ...draft, status: "published" }),
+  unpublish = response(200, { ...draft, status: "draft" }),
   remove = response(204, null),
 } = {}) {
   let savedDrafts = Array.isArray(drafts) ? [...drafts] : [];
+  let savedPublishedQuizzes = [...published];
   mocks.authenticatedFetch.mockImplementation((_user, endpoint, options = {}) => {
     if (endpoint === "/api/lessons") {
-      return Promise.resolve(response(200, [lesson]));
+      return Promise.resolve(response(200, [lessonRecord]));
     }
     if (endpoint === "/api/teacher/classes?include_students=false") {
       return Promise.resolve(response(200, classes));
     }
     if (endpoint === "/api/quizzes/published") {
-      return Promise.resolve(response(200, published));
+      return Promise.resolve(response(200, savedPublishedQuizzes));
     }
     if (options.method === "PUT" && endpoint.endsWith("/grade")) {
       return Promise.resolve(
@@ -202,7 +221,27 @@ function configureRequests({
       return Promise.resolve(currentResponse);
     }
     if (endpoint === "/api/quizzes" && options.method === "POST") {
-      return Promise.resolve(response(201, setupDraft));
+      return Promise.resolve(typeof createDraft === "function" ? createDraft() : createDraft);
+    }
+    if (endpoint.endsWith("/realtime-sessions/current") && !options.method) {
+      return Promise.resolve(
+        typeof recoverRealtimeSession === "function" ? recoverRealtimeSession() : recoverRealtimeSession,
+      );
+    }
+    if (endpoint.endsWith("/realtime-sessions") && !options.method) {
+      return Promise.resolve(
+        typeof realtimeSessionHistory === "function" ? realtimeSessionHistory() : realtimeSessionHistory,
+      );
+    }
+    if (
+      options.method === "POST" &&
+      endpoint.endsWith("/realtime-sessions")
+    ) {
+      return Promise.resolve(
+        typeof createRealtimeSession === "function"
+          ? createRealtimeSession()
+          : createRealtimeSession,
+      );
     }
     if (options.method === "DELETE" && endpoint.startsWith("/api/quizzes/")) {
       const currentRemove = typeof remove === "function" ? remove() : remove;
@@ -223,6 +262,21 @@ function configureRequests({
     if (options.method === "POST" && endpoint.endsWith("/publish")) {
       return Promise.resolve(typeof publish === "function" ? publish() : publish);
     }
+    if (options.method === "POST" && endpoint.endsWith("/unpublish")) {
+      const currentUnpublish =
+        typeof unpublish === "function" ? unpublish() : unpublish;
+      return Promise.resolve(currentUnpublish).then((result) => {
+        if (result.ok) {
+          const quizId = decodeURIComponent(endpoint.split("/").slice(-2)[0]);
+          const quiz = savedPublishedQuizzes.find((item) => item.id === quizId);
+          savedPublishedQuizzes = savedPublishedQuizzes.filter(
+            (item) => item.id !== quizId,
+          );
+          if (quiz) savedDrafts = [...savedDrafts, { ...quiz, status: "draft" }];
+        }
+        return result;
+      });
+    }
     return Promise.resolve(response(404, { detail: "Not found" }));
   });
 }
@@ -231,6 +285,18 @@ async function openTeacherPage() {
   render(<TeacherQuizzes />);
   await screen.findByRole("combobox", { name: "Subject" });
   await screen.findByRole("option", { name: "Biology" });
+}
+
+async function navigateToPhase(user, labelPattern) {
+  const phaseNavigation = screen.getByRole("navigation", { name: "Quiz creation phases" });
+  await user.click(within(phaseNavigation).getByRole("button", { name: labelPattern }));
+}
+
+async function openQuizRecords(user = userEvent.setup()) {
+  await openTeacherPage();
+  await navigateToPhase(user, /Quiz records/i);
+  await screen.findByRole("heading", { name: "Quiz Records" });
+  return user;
 }
 
 async function setupQuiz(user = userEvent.setup()) {
@@ -245,11 +311,12 @@ async function setupQuiz(user = userEvent.setup()) {
 
 async function requestDraft() {
   const user = await setupQuiz();
-  await user.clear(screen.getByRole("spinbutton", { name: "Multiple-choice count" }));
-  await user.type(screen.getByRole("spinbutton", { name: "Multiple-choice count" }), "1");
   await user.click(screen.getByRole("button", { name: "Generate Questions" }));
-  const continueButton = await screen.findByRole("button", { name: "Continue to Quiz Draft" });
+  const continueButton = await screen.findByRole("button", {
+    name: "Continue to Quiz Records",
+  });
   if (!continueButton.disabled) await user.click(continueButton);
+  await navigateToPhase(user, /Quiz Maker/i);
   return user;
 }
 
@@ -283,6 +350,166 @@ describe("teacher quiz review", () => {
     expect(mocks.authenticatedFetch).not.toHaveBeenCalled();
   });
 
+  it("navigates between Quiz Setup and Quiz Records", async () => {
+    render(<TeacherQuizzes />);
+    await screen.findByRole("combobox", { name: "Subject" });
+    const user = userEvent.setup();
+    await navigateToPhase(user, /Quiz records/i);
+    expect(await screen.findByRole("heading", { name: "Quiz Records" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /Quiz Setup/i }));
+    expect(screen.getByRole("combobox", { name: "Subject" })).toBeTruthy();
+  });
+
+  it("saves Realtime delivery settings with the quiz setup", async () => {
+    const savedRealtimeDraft = {
+      ...setupDraft,
+      delivery_mode: "realtime",
+      question_timer_seconds: 35,
+      max_participants: 24,
+      randomize_questions: true,
+      randomize_answers: true,
+      display_leaderboard: true,
+      show_correct_answers: true,
+      allow_late_joining: true,
+      auto_advance: true,
+    };
+    configureRequests({ createDraft: response(201, savedRealtimeDraft) });
+    const user = userEvent.setup();
+    await openTeacherPage();
+    await user.type(screen.getByRole("textbox", { name: "Quiz name" }), "Live Science");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Subject" }), "subject-1");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Lesson" }), lesson.id);
+    await user.click(screen.getByRole("radio", { name: /Realtime/ }));
+    await user.clear(screen.getByRole("spinbutton", { name: "Question timer" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Question timer" }), "35");
+    await user.type(screen.getByRole("spinbutton", { name: "Maximum participants" }), "24");
+    await user.click(screen.getByLabelText("Randomize question order"));
+    await user.click(screen.getByLabelText("Randomize answer choices"));
+    await user.click(screen.getByLabelText("Reveal correct answers after each question"));
+    await user.click(screen.getByLabelText("Allow students to join after start"));
+    await user.click(screen.getByLabelText("Automatically advance when timer expires"));
+    await user.click(screen.getByRole("button", { name: "Save and Continue" }));
+
+    await screen.findByRole("button", { name: "Generate Questions" });
+    const createCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[1] === "/api/quizzes" && call[2]?.method === "POST",
+    );
+    expect(JSON.parse(createCall[2].body)).toMatchObject({
+      delivery_mode: "realtime",
+      question_timer_seconds: 35,
+      max_participants: 24,
+      randomize_questions: true,
+      randomize_answers: true,
+      display_leaderboard: true,
+      show_correct_answers: true,
+      allow_late_joining: true,
+      auto_advance: true,
+    });
+  });
+
+  it("opens the teacher hosting view after creating a realtime room", async () => {
+    const realtimeDraft = {
+      ...draft,
+      id: "quiz-realtime",
+      title: "Live Science",
+      delivery_mode: "realtime",
+      questions: [
+        {
+          type: "multiple_choice",
+          prompt: "Which organelle generates ATP?",
+          options: ["Mitochondria", "Ribosome", "Nucleus", "Vacuole"],
+          correct_answer: "Mitochondria",
+        },
+      ],
+    };
+    configureRequests({ drafts: [realtimeDraft] });
+    vi.stubGlobal("WebSocket", class {
+      constructor() {
+        this.readyState = 1;
+      }
+
+      send() {}
+      close() {}
+    });
+    WebSocket.CLOSING = 2;
+    await openQuizRecords();
+    await userEvent.setup().click(
+      await screen.findByRole("button", { name: "Host live quiz" }),
+    );
+
+    expect(await screen.findByRole("heading", { name: "Live Science" })).toBeTruthy();
+    expect(screen.getByLabelText("Room code").textContent).toBe("ABC123");
+    expect(
+      mocks.authenticatedFetch.mock.calls.some(
+        (call) =>
+          call[1] === "/api/quizzes/quiz-realtime/realtime-sessions/current" &&
+          !call[2]?.method,
+      ),
+    ).toBe(true);
+    expect(
+      mocks.authenticatedFetch.mock.calls.some(
+        (call) =>
+          call[1] === "/api/quizzes/quiz-realtime/realtime-sessions" &&
+          call[2]?.method === "POST",
+      ),
+    ).toBe(true);
+  });
+
+  it("reopens an existing active Realtime session instead of creating another room", async () => {
+    const realtimeDraft = {
+      ...draft,
+      id: "quiz-realtime",
+      title: "Live Science",
+      delivery_mode: "realtime",
+      questions: [{ type: "multiple_choice", prompt: "Question?", options: ["A", "B"], correct_answer: "A" }],
+    };
+    configureRequests({
+      drafts: [realtimeDraft],
+      recoverRealtimeSession: response(200, {
+        session_id: "existing-session",
+        quiz_id: "quiz-realtime",
+        title: "Live Science",
+        room_code: "OLD123",
+        status: "active",
+        participant_count: 2,
+        current_question_index: 0,
+        question_count: 1,
+        participants: [],
+        leaderboard: [],
+      }),
+    });
+    vi.stubGlobal("WebSocket", class {
+      constructor() { this.readyState = 1; }
+      send() {}
+      close() {}
+    });
+    WebSocket.CLOSING = 2;
+    await openQuizRecords();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Host live quiz" }));
+
+    expect(await screen.findByRole("heading", { name: "Live Science" })).toBeTruthy();
+    expect(screen.getByLabelText("Room code").textContent).toBe("OLD123");
+    expect(mocks.authenticatedFetch.mock.calls.some((call) => call[1] === "/api/quizzes/quiz-realtime/realtime-sessions" && call[2]?.method === "POST")).toBe(false);
+  });
+
+  it("keeps completed Realtime session history available", async () => {
+    const realtimeDraft = {
+      ...draft,
+      id: "quiz-realtime",
+      title: "Live Science",
+      delivery_mode: "realtime",
+      questions: [{ type: "multiple_choice", prompt: "Question?", options: ["A", "B"], correct_answer: "A" }],
+    };
+    configureRequests({
+      drafts: [realtimeDraft],
+      realtimeSessionHistory: response(200, [{ session_id: "finished-1", quiz_id: "quiz-realtime", title: "Live Science", status: "completed", participant_count: 3, completed_at: "2026-12-01T00:00:00Z" }]),
+    });
+    await openQuizRecords();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Session history" }));
+    expect(await screen.findByText("Completed Realtime sessions")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "View results" })).toBeTruthy();
+  });
+
   it("loads and displays saved drafts through the authenticated teacher endpoint", async () => {
     const savedDraft = {
       ...draft,
@@ -292,10 +519,10 @@ describe("teacher quiz review", () => {
     };
     configureRequests({ drafts: [savedDraft] });
 
-    await openTeacherPage();
+    await openQuizRecords();
     expect(await screen.findByText("Previously Saved Quiz")).toBeTruthy();
-    expect(screen.getByText("Lesson: Cell Energy")).toBeTruthy();
-    expect(screen.getByText(/Updated:/)).toBeTruthy();
+    expect(screen.getByText("Grade 1 · Section A")).toBeTruthy();
+    expect(screen.getByRole("cell", { name: "Biology" })).toBeTruthy();
 
     const listCall = mocks.authenticatedFetch.mock.calls.find(
       (call) => call[1] === "/api/quizzes",
@@ -309,8 +536,8 @@ describe("teacher quiz review", () => {
     vi.stubGlobal("confirm", confirm);
     const user = userEvent.setup();
 
-    await openTeacherPage();
-    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await openQuizRecords(user);
+    await user.click(await screen.findByRole("button", { name: `Remove quiz ${draft.title}` }));
 
     expect(confirm).toHaveBeenCalledWith(
       `Permanently delete "${draft.title}"? This action cannot be undone.`,
@@ -318,7 +545,7 @@ describe("teacher quiz review", () => {
     expect(
       mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "DELETE"),
     ).toBe(false);
-    expect(screen.getByRole("heading", { name: draft.title, level: 4 })).toBeTruthy();
+    expect(screen.getByText(draft.title)).toBeTruthy();
   });
 
   it("confirms and deletes the correct draft, then refreshes the list", async () => {
@@ -326,8 +553,8 @@ describe("teacher quiz review", () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
     const user = userEvent.setup();
 
-    await openTeacherPage();
-    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await openQuizRecords(user);
+    await user.click(await screen.findByRole("button", { name: `Remove quiz ${draft.title}` }));
 
     expect(
       await screen.findByText(`"${draft.title}" was permanently deleted.`),
@@ -338,7 +565,7 @@ describe("teacher quiz review", () => {
     expect(deleteCall[0]).toBe(mocks.user);
     expect(deleteCall[1]).toBe(`/api/quizzes/${draft.id}`);
     expect(
-      await screen.findByText("You have no saved quiz drafts yet."),
+      await screen.findByText("You have no quiz records yet."),
     ).toBeTruthy();
   });
 
@@ -350,14 +577,14 @@ describe("teacher quiz review", () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
     const user = userEvent.setup();
 
-    await openTeacherPage();
-    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await openQuizRecords(user);
+    await user.click(await screen.findByRole("button", { name: `Remove quiz ${draft.title}` }));
 
     expect(
       await screen.findByText("Only quiz drafts can be deleted."),
     ).toBeTruthy();
-    expect(screen.getByRole("heading", { name: draft.title, level: 4 })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Remove" })).toBeTruthy();
+    expect(screen.getByText(draft.title)).toBeTruthy();
+    expect(screen.getByRole("button", { name: `Remove quiz ${draft.title}` })).toBeTruthy();
   });
 
   it("prevents repeated deletion requests while one is pending", async () => {
@@ -372,11 +599,13 @@ describe("teacher quiz review", () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
     const user = userEvent.setup();
 
-    await openTeacherPage();
-    const removeButton = await screen.findByRole("button", { name: "Remove" });
+    await openQuizRecords(user);
+    const removeButton = await screen.findByRole("button", { name: `Remove quiz ${draft.title}` });
     await user.click(removeButton);
 
-    const removingButton = screen.getByRole("button", { name: "Removing..." });
+    const removingButton = screen.getByRole("button", {
+      name: `Remove quiz ${draft.title}`,
+    });
     expect(removingButton.disabled).toBe(true);
     fireEvent.click(removingButton);
     expect(
@@ -386,7 +615,7 @@ describe("teacher quiz review", () => {
     ).toHaveLength(1);
 
     resolveRemove(response(204, null));
-    await screen.findByText("You have no saved quiz drafts yet.");
+    await screen.findByText("You have no quiz records yet.");
   });
 
   it("clears the editor and publication dialog after deleting the open draft", async () => {
@@ -394,27 +623,28 @@ describe("teacher quiz review", () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
     const user = userEvent.setup();
 
-    await openTeacherPage();
-    await user.click(await screen.findByRole("button", { name: "Reopen draft" }));
-    expect(
-      screen.getByRole("heading", { name: draft.title, level: 3 }),
-    ).toBeTruthy();
+    await openQuizRecords(user);
+    await user.click(await screen.findByRole("button", { name: "Open" }));
+    expect(screen.getByRole("heading", { name: draft.title, level: 2 })).toBeTruthy();
+    await navigateToPhase(user, /Quiz records/i);
     await user.click(screen.getByRole("button", { name: "Publish Quiz" }));
     expect(
       screen.getByRole("dialog", { name: "Configure publication" }),
     ).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Remove" }));
+    await user.click(
+      screen.getByRole("button", { name: `Remove quiz ${draft.title}` }),
+    );
 
-    expect(await screen.findByText("You have no saved quiz drafts yet.")).toBeTruthy();
+    expect(await screen.findByText("You have no quiz records yet.")).toBeTruthy();
     expect(
-      screen.queryByRole("heading", { name: draft.title, level: 3 }),
+      screen.queryByRole("heading", { name: draft.title, level: 2 }),
     ).toBeNull();
     expect(
       screen.queryByRole("dialog", { name: "Configure publication" }),
     ).toBeNull();
   });
 
-  it("reopens the selected saved draft in the existing review editor", async () => {
+  it("opens the selected saved draft in Quiz Maker", async () => {
     const savedDraft = {
       ...draft,
       id: "saved-quiz-2",
@@ -423,22 +653,25 @@ describe("teacher quiz review", () => {
     configureRequests({ drafts: [savedDraft] });
     const user = userEvent.setup();
 
-    await openTeacherPage();
-    await user.click(await screen.findByRole("button", { name: "Reopen draft" }));
+    await openQuizRecords(user);
+    await user.click(await screen.findByRole("button", { name: "Open" }));
 
-    expect(screen.getByRole("heading", { name: "Saved Quiz to Reopen", level: 3 })).toBeTruthy();
-    expect(screen.getByRole("textbox", { name: "Question 1 correct answer" }).value).toBe(
-      "ATP",
-    );
-    expect(screen.getByRole("button", { name: "Draft open" }).getAttribute("aria-pressed")).toBe(
-      "true",
-    );
+    expect(screen.getByRole("heading", { name: "Saved Quiz to Reopen", level: 2 })).toBeTruthy();
+    expect(
+      screen.getByRole("radio", { name: "Mark option A correct for question 1" }).checked,
+    ).toBe(true);
+    await navigateToPhase(user, /Quiz records/i);
+    expect(
+      within(screen.getByRole("navigation", { name: "Quiz creation phases" }))
+        .getByRole("button", { name: /Quiz records/i })
+        .getAttribute("aria-current"),
+    ).toBe("step");
   });
 
   it("shows publishing for saved drafts and validates publication details", async () => {
     configureRequests({ drafts: [draft] });
     const user = userEvent.setup();
-    await openTeacherPage();
+    await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
 
     expect(await screen.findByRole("dialog", { name: "Configure publication" })).toBeTruthy();
@@ -458,7 +691,7 @@ describe("teacher quiz review", () => {
     configureRequests({ drafts: [draft] });
     vi.stubGlobal("confirm", vi.fn(() => true));
     const user = userEvent.setup();
-    await openTeacherPage();
+    await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
 
     await user.clear(screen.getByRole("textbox", { name: "Publication title" }));
@@ -489,7 +722,7 @@ describe("teacher quiz review", () => {
   it("rejects closing times that are not later than opening times", async () => {
     configureRequests({ drafts: [draft] });
     const user = userEvent.setup();
-    await openTeacherPage();
+    await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Grade level" }), "Grade 1");
     await user.selectOptions(screen.getByRole("combobox", { name: "Section" }), "A");
@@ -517,11 +750,98 @@ describe("teacher quiz review", () => {
         availability_status: "scheduled",
       }],
     });
-    await openTeacherPage();
-    expect(await screen.findByRole("heading", { name: "Scheduled ATP Quiz", level: 4 })).toBeTruthy();
-    expect(screen.getByText("Target: Grade 1 — A")).toBeTruthy();
-    expect(screen.getByText("Status: scheduled")).toBeTruthy();
+    await openQuizRecords();
+    expect(await screen.findByText("Scheduled ATP Quiz")).toBeTruthy();
+    expect(screen.getByText("Grade 1 · Section A")).toBeTruthy();
+    expect(screen.getByText("scheduled")).toBeTruthy();
     expect(screen.getByRole("button", { name: "View Results" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Unpublish" })).toBeTruthy();
+  });
+
+  it("requires confirmation before unpublishing a published quiz", async () => {
+    const published = { ...draft, status: "published", published_title: "Published copy" };
+    configureRequests({ published: [published] });
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
+    const user = await openQuizRecords();
+
+    await user.click(await screen.findByRole("button", { name: "Unpublish" }));
+
+    expect(confirm).toHaveBeenCalledWith(
+      'Unpublish "Published copy"? Students will no longer be able to access it.',
+    );
+    expect(
+      mocks.authenticatedFetch.mock.calls.some((call) =>
+        call[1].endsWith("/unpublish"),
+      ),
+    ).toBe(false);
+    expect(
+      within(screen.getByRole("row", { name: /Published copy/ })).getByText(
+        "Published",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "View Results" })).toBeTruthy();
+  });
+
+  it("unpublishes after confirmation and refreshes records only on success", async () => {
+    const published = { ...draft, status: "published", published_title: "Published copy" };
+    configureRequests({ published: [published] });
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const user = await openQuizRecords();
+
+    await user.click(await screen.findByRole("button", { name: "Unpublish" }));
+
+    expect(await screen.findByText('"Published copy" was unpublished.')).toBeTruthy();
+    expect(
+      within(await screen.findByRole("row", { name: /Cell Energy Review/ })).getByText(
+        "Draft",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "View Results" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Publish Quiz" })).toBeTruthy();
+    const unpublishCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[1].endsWith("/unpublish"),
+    );
+    expect(unpublishCall[0]).toBe(mocks.user);
+    expect(unpublishCall[1]).toBe(`/api/quizzes/${published.id}/unpublish`);
+    expect(unpublishCall[2]).toEqual({ method: "POST" });
+    expect(
+      mocks.authenticatedFetch.mock.calls.filter(
+        (call) => call[1] === "/api/quizzes/published",
+      ),
+    ).toHaveLength(2);
+  });
+
+  it("keeps a published record and View Results available when unpublish fails", async () => {
+    const published = { ...draft, status: "published", published_title: "Published copy" };
+    configureRequests({
+      published: [published],
+      unpublish: response(409, {
+        detail: "A quiz with submitted student attempts cannot be unpublished.",
+      }),
+    });
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const user = await openQuizRecords();
+
+    await user.click(await screen.findByRole("button", { name: "Unpublish" }));
+
+    expect(
+      await screen.findByText(
+        "A quiz with submitted student attempts cannot be unpublished.",
+      ),
+    ).toBeTruthy();
+    expect(
+      within(screen.getByRole("row", { name: /Published copy/ })).getByText(
+        "Published",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "View Results" })).toBeTruthy();
+    expect(screen.queryByText('"Published copy" was unpublished.')).toBeNull();
+    expect(
+      mocks.authenticatedFetch.mock.calls.filter(
+        (call) => call[1] === "/api/quizzes/published",
+      ),
+    ).toHaveLength(1);
   });
 
   it("opens quiz results, displays student answers, and saves manual essay grading", async () => {
@@ -621,7 +941,7 @@ describe("teacher quiz review", () => {
       gradedResult: response(200, gradedDetail),
     });
     const user = userEvent.setup();
-    await openTeacherPage();
+    await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "View Results" }));
 
     expect(await screen.findByText("Total students assigned:")).toBeTruthy();
@@ -649,7 +969,7 @@ describe("teacher quiz review", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Back to Published Quizzes" }));
-    expect(await screen.findByRole("heading", { name: "Published ATP Quiz", level: 4 })).toBeTruthy();
+    expect(await screen.findByText("Published ATP Quiz")).toBeTruthy();
   });
 
   it("shows a publishing API error without removing the saved draft", async () => {
@@ -659,7 +979,7 @@ describe("teacher quiz review", () => {
     });
     vi.stubGlobal("confirm", vi.fn(() => true));
     const user = userEvent.setup();
-    await openTeacherPage();
+    await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Grade level" }), "Grade 1");
     await user.selectOptions(screen.getByRole("combobox", { name: "Section" }), "A");
@@ -672,18 +992,28 @@ describe("teacher quiz review", () => {
     await user.click(screen.getByRole("button", { name: "Confirm and Publish" }));
 
     expect(await screen.findByText("Not authorized for that class.")).toBeTruthy();
-    expect(screen.getByRole("heading", { name: draft.title, level: 4 })).toBeTruthy();
+    expect(screen.getByRole("row", { name: /Cell Energy Review/ })).toBeTruthy();
   });
 
-  it("does not offer published quizzes as editable saved drafts", async () => {
+  it("shows published quizzes as read-only records", async () => {
+    const published = { ...draft, status: "published", published_title: "Published copy" };
     configureRequests({
-      drafts: [{ ...draft, status: "published" }],
+      published: [published],
     });
 
-    await openTeacherPage();
-    expect(await screen.findByText("You have no saved quiz drafts yet.")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Reopen draft" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    const user = await openQuizRecords();
+    expect(await screen.findByText("Published copy")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Publish Quiz" })).toBeNull();
+    expect(
+      screen.getByRole("button", {
+        name: "Remove Published copy (published quizzes cannot be removed)",
+      }).disabled,
+    ).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    expect(screen.getByRole("heading", { name: "Published copy", level: 2 })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Generate Questions" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Back to setup" }).disabled).toBe(true);
   });
 
   it("shows loading, empty, and retryable error states for saved drafts", async () => {
@@ -712,10 +1042,11 @@ describe("teacher quiz review", () => {
       return Promise.resolve(response(200, [lesson]));
     });
 
-    await openTeacherPage();
-    expect(screen.getByText("Loading your quiz drafts...")).toBeTruthy();
+    const user = userEvent.setup();
+    await openQuizRecords(user);
+    expect(screen.getByText("Loading quiz records...")).toBeTruthy();
     resolveDraftList(response(200, []));
-    expect(await screen.findByText("You have no saved quiz drafts yet.")).toBeTruthy();
+    expect(await screen.findByText("You have no quiz records yet.")).toBeTruthy();
 
     let retryCount = 0;
     configureRequests({
@@ -727,24 +1058,109 @@ describe("teacher quiz review", () => {
       },
     });
     cleanup();
-    await openTeacherPage();
+    await openQuizRecords();
     expect(
       await screen.findByText("Unable to load your quiz drafts right now. Please try again."),
     ).toBeTruthy();
-    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("You have no saved quiz drafts yet.")).toBeTruthy();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry drafts" }));
+    expect(await screen.findByText("You have no quiz records yet.")).toBeTruthy();
   });
 
-  it("validates the requested question counts before making a request", async () => {
-    const user = await setupQuiz();
-    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+  it("combines title search, subject, and status filters", async () => {
+    const biology = {
+      ...draft,
+      id: "biology-draft",
+      title: "Biology Draft",
+      subject_id: "subject-1",
+    };
+    const chemistry = {
+      ...draft,
+      id: "chemistry-draft",
+      title: "Chemistry Draft",
+      subject_id: "subject-2",
+    };
+    const published = {
+      ...draft,
+      id: "chemistry-published",
+      status: "published",
+      subject_id: "subject-2",
+      published_title: "Chemistry Published",
+    };
+    const classes = [{
+      id: "class-1",
+      grade_level: "Grade 1",
+      section: "A",
+      assigned_subjects: [
+        { id: "subject-1", name: "Biology" },
+        { id: "subject-2", name: "Chemistry" },
+      ],
+    }];
+    configureRequests({ drafts: [biology, chemistry], published: [published], classes });
+    const user = await openQuizRecords();
 
-    expect(
-      screen.getByText("Request at least one question across all types."),
-    ).toBeTruthy();
-    expect(
-      mocks.authenticatedFetch.mock.calls.some((call) => call[1].endsWith("/generate-quiz")),
-    ).toBe(false);
+    await user.type(
+      screen.getByRole("searchbox", { name: "Search quizzes by title" }),
+      "Chemistry",
+    );
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Filter quizzes by subject" }),
+      "subject-2",
+    );
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Filter quizzes by status" }),
+      "draft",
+    );
+
+    expect(screen.getByText("Chemistry Draft")).toBeTruthy();
+    expect(screen.queryByText("Chemistry Published")).toBeNull();
+    expect(screen.queryByText("Biology Draft")).toBeNull();
+    expect(screen.getByText("Showing 1–1 of 1 records")).toBeTruthy();
+  });
+
+  it("paginates eight records at a time and resets pagination after filtering", async () => {
+    const records = Array.from({ length: 10 }, (_, index) => ({
+      ...draft,
+      id: `page-quiz-${index + 1}`,
+      title: `Page Quiz ${index + 1}`,
+      updated_at: new Date(Date.UTC(2026, 0, 10 - index)).toISOString(),
+    }));
+    configureRequests({ drafts: records });
+    const user = await openQuizRecords();
+
+    expect(screen.getByText("Showing 1–8 of 10 records")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Page 1" }).getAttribute("aria-current")).toBe(
+      "page",
+    );
+    await user.click(screen.getByRole("button", { name: "Page 2" }));
+    expect(screen.getByText("Showing 9–10 of 10 records")).toBeTruthy();
+    expect(screen.getByText("Page Quiz 9")).toBeTruthy();
+
+    const search = screen.getByRole("searchbox", { name: "Search quizzes by title" });
+    await user.type(search, "Page Quiz 10");
+    expect(screen.getByText("Showing 1–1 of 1 records")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Page 1" }).getAttribute("aria-current")).toBe(
+      "page",
+    );
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByText("Showing 1–8 of 10 records")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Page 1" }).getAttribute("aria-current")).toBe(
+      "page",
+    );
+  });
+
+  it("keeps the compact generation controls visible without question-count inputs", async () => {
+    await setupQuiz();
+    expect(screen.getByRole("combobox", { name: "Difficulty" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Optional focus instructions" })).toBeTruthy();
+    expect(screen.getByText("5 requested")).toBeTruthy();
+    for (const label of [
+      "Multiple-choice count",
+      "True/false count",
+      "Identification count",
+      "Essay count",
+    ]) {
+      expect(screen.queryByRole("spinbutton", { name: label })).toBeNull();
+    }
   });
 
   it("uses the authenticated teacher and the lesson generation endpoint", async () => {
@@ -753,6 +1169,9 @@ describe("teacher quiz review", () => {
     await waitFor(() => {
       expect(screen.getByText("Cell Energy Review")).toBeTruthy();
     });
+    expect(screen.getByRole("heading", { name: "Generation settings" })).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: "Difficulty" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Optional focus instructions" })).toBeTruthy();
     const generationCall = mocks.authenticatedFetch.mock.calls.find((call) =>
       call[1].endsWith("/generate-quiz"),
     );
@@ -761,9 +1180,9 @@ describe("teacher quiz review", () => {
     expect(generationCall[2].method).toBe("POST");
     expect(JSON.parse(generationCall[2].body)).toEqual({
       question_counts: {
-        multiple_choice: 1,
-        true_false: 0,
-        identification: 0,
+        multiple_choice: 3,
+        true_false: 1,
+        identification: 1,
         essay: 0,
       },
       instructions: null,
@@ -781,7 +1200,6 @@ describe("teacher quiz review", () => {
       }),
     });
     const user = await setupQuiz();
-    await user.type(screen.getByRole("spinbutton", { name: "Multiple-choice count" }), "1");
     const button = screen.getByRole("button", { name: "Generate Questions" });
     await user.click(button);
     expect(await screen.findByText(/Generating and validating questions/)).toBeTruthy();
@@ -793,10 +1211,40 @@ describe("teacher quiz review", () => {
     ).toHaveLength(1);
 
     resolveGeneration(response(201, draft));
-    await screen.findByRole("button", { name: "Continue to Quiz Draft" });
+    await screen.findByRole("button", { name: "Continue to Quiz Records" });
   });
 
-  it("shows field-level API validation errors", async () => {
+  it("allocates an essay question when the lesson supports open-ended assessment", async () => {
+    configureRequests({
+      lessonRecord: {
+        ...lesson,
+        content: {
+          ...lesson.content,
+          blocks: [
+            {
+              type: "paragraph",
+              text: "Cellular energy is a central concept in biology. ATP stores energy and transfers it between cellular processes. Compare the ways organisms use energy for growth and repair. Explain why energy transfer matters when cells respond to changing conditions. These processes connect storage, transfer, and use of energy. As a result, students can analyze how ATP supports life. The lesson describes evidence, examples, and relationships among these ideas in detail. Learners can support answers using the lesson's examples and connect observations to underlying changes within cells across different organisms.",
+            },
+          ],
+        },
+      },
+    });
+    const user = await setupQuiz();
+    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+    await screen.findByRole("button", { name: "Continue to Quiz Records" });
+
+    const generationCall = mocks.authenticatedFetch.mock.calls.find((call) =>
+      call[1].endsWith("/generate-quiz"),
+    );
+    expect(JSON.parse(generationCall[2].body).question_counts).toEqual({
+      multiple_choice: 2,
+      true_false: 1,
+      identification: 1,
+      essay: 1,
+    });
+  });
+
+  it("shows a clear message when the generated request fails validation", async () => {
     configureRequests({
       generation: response(422, {
           detail: [
@@ -811,12 +1259,7 @@ describe("teacher quiz review", () => {
 
     expect(
       await screen.findByText(
-        "The server rejected this count. Enter a whole number from 0 to 50.",
-      ),
-    ).toBeTruthy();
-    expect(
-      screen.getByText(
-        "Generation failed validation. Check the question counts and selected lesson content.",
+        "Generation failed validation. Check the selected lesson content and try again.",
       ),
     ).toBeTruthy();
   });
@@ -838,15 +1281,17 @@ describe("teacher quiz review", () => {
   });
 
   it("renders each question type, teacher answers, evidence and validation warnings", async () => {
-    await requestDraft();
+    const user = await requestDraft();
 
     expect(await screen.findByText("Cell Energy Review")).toBeTruthy();
     expect(screen.getByText("Draft — teacher review required")).toBeTruthy();
-    expect(screen.getByText("multiple choice")).toBeTruthy();
+    expect(screen.getAllByText("multiple choice")).toHaveLength(2);
     expect(screen.getByText("true false")).toBeTruthy();
     expect(screen.getByText("identification")).toBeTruthy();
     expect(screen.getByText("essay")).toBeTruthy();
-    expect(screen.getByRole("textbox", { name: "Question 1 correct answer" })).toBeTruthy();
+    expect(
+      screen.getByRole("radio", { name: "Mark option A correct for question 1" }).checked,
+    ).toBe(true);
     expect(screen.getByRole("textbox", { name: "Question 1 option 4" }).value).toBe("Water");
     expect(
       screen.getByText("The lesson identifies ATP as the energy carrier."),
@@ -859,12 +1304,14 @@ describe("teacher quiz review", () => {
       ),
     ).toBeTruthy();
     expect(screen.getAllByText("ATP stores usable energy.").length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: "Question 3, Needs review" }));
     expect(
       screen.getByRole("combobox", { name: "Question 3 evidence block" }).value,
     ).toBe("2");
     expect(
       screen.getByRole("textbox", { name: "Question 3 accepted alternatives" }).value,
     ).toBe("adenosine triphosphate");
+    await user.click(screen.getByRole("button", { name: "Question 4, Needs review" }));
     expect(screen.getByRole("textbox", { name: "Question 4 rubric item 1" }).value).toBe(
       "Describe energy storage.",
     );
@@ -874,15 +1321,197 @@ describe("teacher quiz review", () => {
     expect(screen.getByText(/Review the evidence for clarity/)).toBeTruthy();
   });
 
+  it("previews the full quiz without answers, validation, or teacher review controls", async () => {
+    const user = await requestDraft();
+    const saveButton = screen.getByRole("button", { name: "Save Draft" });
+    const previewButton = screen.getByRole("button", { name: "Student Preview" });
+    expect(
+      Boolean(saveButton.compareDocumentPosition(previewButton) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    await user.click(previewButton);
+
+    for (const question of draft.questions) {
+      expect(screen.getByText(question.prompt)).toBeTruthy();
+    }
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByText("Draft — teacher review required")).toBeNull();
+    expect(screen.queryByText(/Validation details/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Question 1,/ })).toBeNull();
+    expect(screen.queryByText("Add question")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Exit Student Preview" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    await user.click(screen.getByRole("button", { name: "Exit Student Preview" }));
+    expect(screen.getByText("Draft — teacher review required")).toBeTruthy();
+    expect(screen.getByRole("radio", { name: "Mark option A correct for question 1" })).toBeTruthy();
+  });
+
+  it("dismisses the notice through question selection and autosave without changing review state", async () => {
+    const user = await requestDraft();
+
+    expect(screen.getByText("Draft — teacher review required")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Question 1, Checks passed" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Question 2, Needs review" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue to Quiz Records" }).disabled).toBe(
+      false,
+    );
+    await user.click(screen.getByRole("button", { name: "Dismiss draft review notice" }));
+
+    expect(screen.queryByText("Draft — teacher review required")).toBeNull();
+    expect(
+      mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "PATCH"),
+    ).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Question 2, Needs review" }));
+    expect(screen.queryByText("Draft — teacher review required")).toBeNull();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Question 2 text" }), {
+      target: { value: "Autosaved edit with notice dismissed." },
+    });
+    await screen.findByText("Draft changes saved.", {}, { timeout: 3000 });
+
+    expect(screen.queryByText("Draft — teacher review required")).toBeNull();
+    expect(screen.getByRole("button", { name: "Question 2, Needs review" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue to Quiz Records" }).disabled).toBe(
+      false,
+    );
+    const saveCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[2]?.method === "PATCH",
+    );
+    expect(JSON.parse(saveCall[2].body)).not.toHaveProperty("review_notice_dismissed");
+  });
+
+  it("shows the notice again when a different saved draft is opened", async () => {
+    const otherSavedDraft = {
+      ...draft,
+      id: "saved-quiz-notice-reset",
+      title: "Another Quiz Draft",
+    };
+    configureRequests({ drafts: [otherSavedDraft] });
+    const user = await requestDraft();
+    await user.click(screen.getByRole("button", { name: "Dismiss draft review notice" }));
+
+    expect(screen.queryByText("Draft — teacher review required")).toBeNull();
+    await navigateToPhase(user, /Quiz records/i);
+    await user.click(screen.getByRole("button", { name: "Open" }));
+
+    expect(
+      screen.getByRole("heading", { name: "Another Quiz Draft", level: 2 }),
+    ).toBeTruthy();
+    expect(screen.getByText("Draft — teacher review required")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dismiss draft review notice" })).toBeTruthy();
+  });
+
+  it("uses a typed question navigator and preserves edits when switching questions", async () => {
+    const user = await requestDraft();
+
+    expect(screen.getAllByText("multiple choice")).toHaveLength(2);
+    const questionText = screen.getByRole("textbox", { name: "Question 1 text" });
+    await user.clear(questionText);
+    await user.type(questionText, "Keep this edit while navigating.");
+    await user.click(screen.getByRole("button", { name: /Question 2,/ }));
+    expect(screen.getByRole("textbox", { name: "Question 2 text" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /Question 1,/ }));
+
+    expect(screen.getByRole("textbox", { name: "Question 1 text" }).value).toBe(
+      "Keep this edit while navigating.",
+    );
+    const questionDetails = screen.getByText("Explanation and lesson evidence");
+    expect(questionDetails.closest("details").open).toBe(false);
+    await user.click(questionDetails);
+    expect(screen.getByRole("textbox", { name: "Question 1 evidence quote" })).toBeTruthy();
+  });
+
+  it("deletes the active first question and selects the next question", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const user = await requestDraft();
+
+    await user.click(screen.getByRole("button", { name: "Delete question 1" }));
+
+    expect(window.confirm).toHaveBeenCalledWith(
+      "Delete question 1? This cannot be undone.",
+    );
+    expect(screen.getByRole("textbox", { name: "Question 1 text" }).value).toBe(
+      "ATP stores usable energy.",
+    );
+    expect(screen.getByRole("button", { name: "Question 1, Needs review" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Delete question 4" })).toBeNull();
+  });
+
+  it("deletes a middle question, preserves edits, and autosaves the remaining draft", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const user = await requestDraft();
+    await user.click(screen.getByRole("button", { name: /Question 4,/ }));
+
+    const essayPrompt = screen.getByRole("textbox", { name: "Question 4 text" });
+    fireEvent.change(essayPrompt, { target: { value: "Keep this essay edit." } });
+    await user.click(screen.getByRole("button", { name: "Delete question 2" }));
+
+    expect(screen.getByRole("textbox", { name: "Question 3 text" }).value).toBe(
+      "Keep this essay edit.",
+    );
+    await screen.findByText("Draft changes saved.", {}, { timeout: 3000 });
+
+    const saveCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[2]?.method === "PATCH",
+    );
+    expect(saveCall).toBeTruthy();
+    const savedQuestions = JSON.parse(saveCall[2].body).questions;
+    expect(savedQuestions).toHaveLength(3);
+    expect(savedQuestions.map((question) => question.type)).toEqual([
+      "multiple_choice",
+      "identification",
+      "essay",
+    ]);
+    expect(savedQuestions[2].prompt).toBe("Keep this essay edit.");
+  });
+
+  it("deletes the last navigator question and supports removing the final remaining question", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const user = await requestDraft();
+
+    await user.click(screen.getByRole("button", { name: "Delete question 4" }));
+    expect(screen.getByRole("textbox", { name: "Question 1 text" }).value).toBe(
+      "What molecule stores energy?",
+    );
+    await user.click(screen.getByRole("button", { name: "Delete question 3" }));
+    await user.click(screen.getByRole("button", { name: "Delete question 2" }));
+    await user.click(screen.getByRole("button", { name: "Delete question 1" }));
+
+    expect(screen.getByText(/No questions yet\. Add one manually/)).toBeTruthy();
+    expect(screen.getByText("Add question")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue to Quiz Records" }).disabled).toBe(
+      true,
+    );
+  });
+
+  it("does not delete or navigate when question deletion is canceled", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => false));
+    const user = await requestDraft();
+
+    await user.click(screen.getByRole("button", { name: "Delete question 2" }));
+
+    expect(window.confirm).toHaveBeenCalledWith(
+      "Delete question 2? This cannot be undone.",
+    );
+    expect(screen.getByRole("textbox", { name: "Question 1 text" }).value).toBe(
+      "What molecule stores energy?",
+    );
+    expect(screen.getByRole("button", { name: /Question 2,/ })).toBeTruthy();
+    expect(
+      mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "PATCH"),
+    ).toBe(false);
+  });
+
   it("keeps edits local and never changes draft status or publishes", async () => {
     const user = await requestDraft();
-    const answer = await screen.findByRole("textbox", {
-      name: "Question 1 correct answer",
+    const correctAnswer = await screen.findByRole("radio", {
+      name: "Mark option B correct for question 1",
     });
-    await user.clear(answer);
-    await user.type(answer, "Changed answer");
+    await user.click(correctAnswer);
 
-    expect(screen.getByDisplayValue("Changed answer")).toBeTruthy();
+    expect(correctAnswer.checked).toBe(true);
     expect(screen.getByText("Draft — teacher review required")).toBeTruthy();
     expect(
       screen.getByText(/Review every question before using it with students/),
@@ -901,25 +1530,42 @@ describe("teacher quiz review", () => {
       questions: [
         {
           ...draft.questions[0],
+          options: ["Changed ATP", ...draft.questions[0].options.slice(1)],
           correct_answer: "Changed ATP",
         },
         ...draft.questions.slice(1),
       ],
       updated_at: "2026-02-01T00:00:00Z",
     };
+    const setupDraft = { ...draft, title: "Updated Cell Energy Quiz" };
 
-    configureRequests({ save: response(200, updatedDraft) });
+    let setupSaveCount = 0;
+    configureRequests({
+      save: () => {
+        setupSaveCount += 1;
+        return response(200, setupSaveCount === 1 ? setupDraft : updatedDraft);
+      },
+    });
 
     const user = await requestDraft();
-    const answer = await screen.findByRole("textbox", {
-      name: "Question 1 correct answer",
-    });
-    await user.clear(answer);
-    await user.type(answer, "Changed ATP");
-
-    const titleInput = screen.getByRole("textbox", { name: "Quiz title" });
+    expect(document.getElementById("quiz-maker-title").textContent).toBe("Cell Energy Review");
+    const quizMetadata = screen.getByRole("group", { name: "Quiz information" });
+    expect(quizMetadata.textContent).toContain("4 Questions");
+    expect(quizMetadata.textContent).toContain("Time: 20 min");
+    expect(quizMetadata.textContent).toContain("Passing: 70%");
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review draft" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: /Quiz setup/ }));
+    const titleInput = await screen.findByRole("textbox", { name: "Quiz name" });
     await user.clear(titleInput);
     await user.type(titleInput, "Updated Cell Energy Quiz");
+    await user.click(screen.getByRole("button", { name: "Save and Continue" }));
+    await screen.findByRole("button", { name: "Generate Questions" });
+
+    await user.click(screen.getByRole("button", { name: "Question 1, Checks passed" }));
+    const option = screen.getByRole("textbox", { name: "Question 1 option 1" });
+    await user.clear(option);
+    await user.type(option, "Changed ATP");
 
     const saveButton = screen.getByRole("button", { name: "Save Draft" });
     await user.click(saveButton);
@@ -929,7 +1575,9 @@ describe("teacher quiz review", () => {
     });
 
     const patchCall = mocks.authenticatedFetch.mock.calls.find(
-      (call) => call[2]?.method === "PATCH",
+      (call) =>
+        call[2]?.method === "PATCH" &&
+        Array.isArray(JSON.parse(call[2].body).questions),
     );
     expect(patchCall).toBeTruthy();
     expect(patchCall[0]).toBe(mocks.user);
@@ -937,6 +1585,7 @@ describe("teacher quiz review", () => {
 
     const parsedBody = JSON.parse(patchCall[2].body);
     expect(parsedBody.title).toBe("Updated Cell Energy Quiz");
+    expect(parsedBody.questions[0].options[0]).toBe("Changed ATP");
     expect(parsedBody.questions[0].correct_answer).toBe("Changed ATP");
     expect(parsedBody.questions).toHaveLength(4);
     expect(parsedBody.questions[1].type).toBe("true_false");
@@ -990,7 +1639,7 @@ describe("teacher quiz review", () => {
     expect(screen.getByDisplayValue("Server verified question prompt?")).toBeTruthy();
   });
 
-  it("refreshes My Quiz Drafts after a successful save", async () => {
+  it("refreshes Quiz Records after a successful save", async () => {
     let savedDrafts = [];
     const updatedDraft = {
       ...draft,
@@ -1010,12 +1659,10 @@ describe("teacher quiz review", () => {
       (call) => call[1] === "/api/quizzes",
     ).length;
     await user.click(await screen.findByRole("button", { name: "Save Draft" }));
+    await screen.findByText("Draft changes saved.");
+    await navigateToPhase(user, /Quiz records/i);
 
-    const savedDraftTitle = await screen.findByRole("heading", {
-      name: "Updated Saved Draft",
-      level: 4,
-    });
-    expect(savedDraftTitle).toBeTruthy();
+    expect(await screen.findByText("Updated Saved Draft")).toBeTruthy();
     expect(
       mocks.authenticatedFetch.mock.calls.filter((call) => call[1] === "/api/quizzes"),
     ).toHaveLength(draftListCallsBeforeSave + 1);
@@ -1028,7 +1675,7 @@ describe("teacher quiz review", () => {
 
     const user = await requestDraft();
     const answer = await screen.findByRole("textbox", {
-      name: "Question 1 correct answer",
+      name: "Question 1 option 1",
     });
     await user.clear(answer);
     await user.type(answer, "My Unsaved Edit");
@@ -1042,6 +1689,9 @@ describe("teacher quiz review", () => {
       ).toBeTruthy();
     });
     expect(screen.getByDisplayValue("My Unsaved Edit")).toBeTruthy();
+    expect(
+      screen.getByRole("radio", { name: "Mark option A correct for question 1" }).checked,
+    ).toBe(true);
   });
 
   it("prevents duplicate save submissions while a save is in progress", async () => {
@@ -1083,9 +1733,6 @@ describe("teacher quiz review", () => {
     configureRequests({ generation: response(201, publishedDraft) });
 
     const user = await requestDraft();
-    const publishedBadges = await screen.findAllByText("Published");
-    expect(publishedBadges.length).toBeGreaterThan(0);
-
     const saveButton = screen.getByRole("button", { name: "Save Draft" });
     expect(saveButton.disabled).toBe(true);
 
@@ -1117,7 +1764,7 @@ describe("teacher quiz review", () => {
     expect(screen.getByRole("textbox", { name: "Quiz title" }).disabled).toBe(true);
     expect(screen.getByRole("textbox", { name: "Question 1 text" }).disabled).toBe(true);
     expect(
-      screen.getByRole("textbox", { name: "Question 1 correct answer" }).disabled,
+      screen.getByRole("radio", { name: "Mark option A correct for question 1" }).disabled,
     ).toBe(true);
 
     const user = userEvent.setup();

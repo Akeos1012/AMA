@@ -40,6 +40,9 @@ def _request_context(request: Request | None) -> dict[str, str]:
         request_id = str(uuid4())
         request_id_source = "server"
 
+    if request is not None:
+        request.state.request_id = request_id
+
     return {
         "request_id": request_id,
         "request_id_source": request_id_source,

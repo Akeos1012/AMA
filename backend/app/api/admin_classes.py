@@ -6,7 +6,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException, status
 from firebase_admin import auth as firebase_auth, firestore
 from google.api_core.exceptions import AlreadyExists, NotFound
-from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+from google.cloud.firestore_v1 import FieldFilter, SERVER_TIMESTAMP
 
 from app.api.auth import require_admin, verify_firebase_token
 from app.services.class_constraints import (
@@ -188,9 +188,7 @@ def validate_class_constraints(
 
 def active_membership_count(database, class_id: str, transaction=None) -> int:
     query = database.collection(MEMBERSHIP_COLLECTION).where(
-        "class_id",
-        "==",
-        class_id,
+        filter=FieldFilter("class_id", "==", class_id)
     )
     snapshots = transaction.get(query) if transaction else query.stream()
     return len(
@@ -395,7 +393,7 @@ def list_teacher_classes(
             class_ids.add(document.id)
 
     for document in database.collection(ASSIGNMENT_COLLECTION).where(
-        "teacher_uid", "==", teacher_uid
+        filter=FieldFilter("teacher_uid", "==", teacher_uid)
     ).stream():
         assignment_data = document.to_dict() or {}
         if assignment_data.get("status") == "active":
@@ -415,7 +413,7 @@ def list_teacher_classes(
         assignment_records = [
             record.to_dict() or {}
             for record in database.collection(ASSIGNMENT_COLLECTION)
-            .where("class_id", "==", class_id)
+            .where(filter=FieldFilter("class_id", "==", class_id))
             .stream()
         ]
         subject_entries: list[dict[str, Any]] = []
@@ -464,7 +462,7 @@ def list_teacher_classes(
         membership_records = [
             record.to_dict() or {}
             for record in database.collection(MEMBERSHIP_COLLECTION)
-            .where("class_id", "==", class_id)
+            .where(filter=FieldFilter("class_id", "==", class_id))
             .stream()
         ]
         students: list[dict[str, Any]] = []
@@ -716,7 +714,7 @@ def list_teacher_assignments(class_id: str) -> list[TeacherSubjectAssignmentResp
     assignments = [
         assignment_response(document.id, document.to_dict() or {})
         for document in database.collection(ASSIGNMENT_COLLECTION)
-        .where("class_id", "==", class_id)
+        .where(filter=FieldFilter("class_id", "==", class_id))
         .stream()
     ]
     return sorted(
@@ -900,7 +898,7 @@ def list_memberships(class_id: str) -> list[StudentMembershipResponse]:
     memberships = [
         membership_response(document.id, document.to_dict() or {})
         for document in database.collection(MEMBERSHIP_COLLECTION)
-        .where("class_id", "==", class_id)
+        .where(filter=FieldFilter("class_id", "==", class_id))
         .stream()
     ]
     return sorted(memberships, key=lambda item: (item.student_uid, item.id))
@@ -985,9 +983,7 @@ def create_membership(
                     )
 
                 memberships_query = database.collection(MEMBERSHIP_COLLECTION).where(
-                    "student_uid",
-                    "==",
-                    data.student_uid,
+                    filter=FieldFilter("student_uid", "==", data.student_uid)
                 )
                 active_memberships = transaction.get(memberships_query)
                 if any(

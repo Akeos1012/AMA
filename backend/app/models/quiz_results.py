@@ -15,6 +15,14 @@ class QuizResultScore(BaseModel):
     passed: bool | None = None
 
 
+class QuizAttemptOption(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    attempt_id: str
+    attempt_number: int = Field(default=1, ge=1)
+    submitted_at: datetime | None = None
+
+
 class QuizStudentResultSummary(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -23,6 +31,10 @@ class QuizStudentResultSummary(BaseModel):
     submitted: bool
     submitted_at: datetime | None = None
     score: QuizResultScore | None = None
+    attempt_count: int = Field(default=0, ge=0)
+    best_attempt_id: str | None = None
+    best_attempt_number: int | None = Field(default=None, ge=1)
+    attempts: list[QuizAttemptOption] = Field(default_factory=list)
 
 
 class QuizResultsResponse(BaseModel):
@@ -77,6 +89,54 @@ class QuizStudentResultDetail(BaseModel):
     title: str
     student: QuizStudentResultSummary
     questions: list[QuizResultQuestion]
+    attempt_id: str | None = None
+    attempt_number: int = Field(default=1, ge=1)
+
+
+class StudentQuizAttemptQuestionResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    question_id: int = Field(ge=0)
+    question_type: Literal[
+        "multiple_choice",
+        "true_false",
+        "identification",
+        "essay",
+    ]
+    prompt: str
+    student_answer: str | bool | None = None
+    correctness: Literal[
+        "correct",
+        "incorrect",
+        "partially_correct",
+        "pending",
+        "not_submitted",
+    ]
+    earned_points: float = Field(ge=0)
+    possible_points: float = Field(gt=0)
+    feedback: list[QuizRubricCriterionResult] = Field(default_factory=list)
+    correct_answer: str | bool | None = None
+    explanation: str | None = None
+
+
+class StudentQuizAttemptResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    attempt_id: str
+    attempt_number: int = Field(ge=1)
+    submitted_at: datetime | None = None
+    score: QuizResultScore
+    questions: list[StudentQuizAttemptQuestionResult]
+
+
+class StudentQuizResultsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    quiz_id: str
+    title: str
+    attempts: list[StudentQuizAttemptResult]
+    best_attempt_id: str | None = None
+    answer_key_released: bool = False
 
 
 class EssayQuestionGrade(BaseModel):
@@ -90,3 +150,4 @@ class QuizEssayGradeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     essay_grades: list[EssayQuestionGrade]
+    attempt_id: str | None = None

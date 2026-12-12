@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import PortalLayout from "../../components/PortalLayout.jsx";
 import { authenticatedFetch } from "../../services/api.js";
+import { createRealtimeWebSocketConnection } from "../../services/realtimeWebSocket.js";
 import {
   auth,
   getIdTokenResult,
@@ -83,6 +84,24 @@ export default function StudentQuizzes() {
   const [isLoadingQuiz, setIsLoadingQuiz] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [remainingSeconds, setRemainingSeconds] = useState(null);
+  const [isSavingAnswers, setIsSavingAnswers] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [savedAt, setSavedAt] = useState("");
+  const [answersDirty, setAnswersDirty] = useState(false);
+  const [roomCode, setRoomCode] = useState(
+    () => new URLSearchParams(window.location.search).get("room")?.toUpperCase() || "",
+  );
+  const [realtimeSession, setRealtimeSession] = useState(null);
+  const [realtimeState, setRealtimeState] = useState(null);
+  const [realtimeError, setRealtimeError] = useState("");
+  const [realtimeAnswer, setRealtimeAnswer] = useState("");
+  const [realtimeResults, setRealtimeResults] = useState(null);
+  const [studentResults, setStudentResults] = useState(null);
+  const [resultsError, setResultsError] = useState("");
+  const [realtimeNow, setRealtimeNow] = useState(Date.now());
+  const [realtimeConnectionStatus, setRealtimeConnectionStatus] = useState("Connecting");
+  const realtimeConnectionRef = useRef(null);
+  const realtimeAnswerSubmitted = realtimeState?.student_has_submitted === true;
 
   useEffect(() => {
     if (!selectedQuiz || !Number.isInteger(remainingSeconds) || remainingSeconds <= 0) {
@@ -95,6 +114,107 @@ export default function StudentQuizzes() {
     }, 1000);
     return () => window.clearInterval(timerId);
   }, [selectedQuiz]);
+
+  useEffect(() => {
+    if (!selectedQuiz?.attempt_id || !answersDirty || !activeUser || remainingSeconds === 0) {
+      return undefined;
+    }
+    const timerId = window.setTimeout(async () => {
+      setIsSavingAnswers(true);
+      setSaveError("");
+      try {
+        const savedAnswers = selectedQuiz.questions
+          .filter((question) => answers[question.id] !== "" && answers[question.id] !== undefined)
+          .map((question) => ({
+            question_id: question.id,
+            answer:
+              question.type === "true_false"
+                ? answers[question.id] === "true"
+                : answers[question.id],
+          }));
+        const response = await authenticatedFetch(
+          activeUser,
+          `/api/student/quizzes/${encodeURIComponent(selectedQuiz.id)}/attempts/${encodeURIComponent(selectedQuiz.attempt_id)}`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ answers: savedAnswers }),
+          },
+        );
+        await parseResponse(response);
+        setAnswersDirty(false);
+        setSavedAt(new Date().toLocaleTimeString());
+      } catch (error) {
+        console.error("Could not save quiz answers:", error);
+        setSaveError(error.message || "Unable to save answers. Check your connection.");
+      } finally {
+        setIsSavingAnswers(false);
+      }
+    }, 650);
+    return () => window.clearTimeout(timerId);
+  }, [activeUser, answers, answersDirty, remainingSeconds, selectedQuiz]);
+
+  useEffect(() => {
+    if (!activeUser || !realtimeSession?.session_id) return undefined;
+    const connection = createRealtimeWebSocketConnection({
+      user: activeUser,
+      sessionId: realtimeSession.session_id,
+      onStatus: (status) => {
+        const labels = {
+          connecting: "Connecting",
+          connected: "Connected",
+          reconnecting: "Reconnecting",
+          failed: "Connection failed",
+        };
+        setRealtimeConnectionStatus(labels[status] || status);
+      },
+      onMessage: (message) => {
+        if (message.type === "state") setRealtimeState(message.data);
+      },
+      onError: (connectionError) => {
+        if (connectionError.connectionType === "auth") {
+          setRealtimeError("Authentication or live quiz access was denied. Please rejoin the quiz.");
+        } else if (connectionError.connectionType === "token") {
+          setRealtimeError("Unable to refresh Firebase authentication for the live quiz.");
+        } else if (connectionError.connectionType === "retry-limit") {
+          setRealtimeError("The live quiz connection could not be restored.");
+        } else if (connectionError.connectionType === "protocol") {
+          setRealtimeError("A live quiz update could not be read.");
+        }
+      },
+    });
+    realtimeConnectionRef.current = connection;
+    return () => {
+      connection.stop();
+      if (realtimeConnectionRef.current === connection) {
+        realtimeConnectionRef.current = null;
+      }
+    };
+  }, [activeUser, realtimeSession?.session_id]);
+
+  useEffect(() => {
+    if (["completed", "closed"].includes(realtimeState?.status)) {
+      realtimeConnectionRef.current?.stop();
+    }
+  }, [realtimeState?.status]);
+
+  useEffect(() => {
+    if (realtimeState?.student_has_submitted) {
+      const submittedAnswer = realtimeState.student_submitted_answer;
+      setRealtimeAnswer(
+        typeof submittedAnswer === "boolean" ? String(submittedAnswer) : submittedAnswer || "",
+      );
+    } else {
+      setRealtimeAnswer("");
+    }
+    setRealtimeResults(null);
+  }, [realtimeState?.current_question_index, realtimeState?.student_has_submitted, realtimeState?.student_submitted_answer]);
+
+  useEffect(() => {
+    if (!realtimeSession) return undefined;
+    const timerId = window.setInterval(() => setRealtimeNow(Date.now()), 1000);
+    return () => window.clearInterval(timerId);
+  }, [realtimeSession]);
 
   useEffect(() => {
     let isMounted = true;
@@ -165,7 +285,18 @@ export default function StudentQuizzes() {
       const data = await parseResponse(response);
       setSelectedQuiz(data);
       setRemainingSeconds(data.time_remaining_seconds ?? null);
-      setAnswers(Object.fromEntries(data.questions.map((question) => [question.id, ""])));
+      const restored = Object.fromEntries(data.questions.map((question) => [question.id, ""]));
+      for (const savedAnswer of data.saved_answers || []) {
+        if (Number.isInteger(savedAnswer.question_id) && savedAnswer.question_id in restored) {
+          restored[savedAnswer.question_id] =
+            typeof savedAnswer.answer === "boolean"
+              ? String(savedAnswer.answer)
+              : savedAnswer.answer;
+        }
+      }
+      setAnswers(restored);
+      setAnswersDirty(false);
+      setSavedAt("");
     } catch (loadError) {
       console.error("Could not open student quiz:", loadError);
       setQuizError("This quiz is no longer available. Refresh the list and try again.");
@@ -208,6 +339,7 @@ export default function StudentQuizzes() {
                   ? answers[question.id] === "true"
                   : answers[question.id],
             })),
+            attempt_id: selectedQuiz.attempt_id,
           }),
         },
       );
@@ -215,6 +347,7 @@ export default function StudentQuizzes() {
       setSelectedQuiz(null);
       setRemainingSeconds(null);
       setAnswers({});
+      setAnswersDirty(false);
       setRetryCount((count) => count + 1);
     } catch (submitError) {
       console.error("Could not submit student quiz:", submitError);
@@ -227,12 +360,101 @@ export default function StudentQuizzes() {
     }
   };
 
+  const joinRealtimeQuiz = async (event) => {
+    event.preventDefault();
+    if (!activeUser || !roomCode.trim()) return;
+    setRealtimeError("");
+    try {
+      const response = await authenticatedFetch(activeUser, "/api/realtime/sessions/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room_code: roomCode.trim().toUpperCase() }),
+      });
+      const session = await parseResponse(response);
+      setRealtimeSession(session);
+      setRealtimeState(session);
+      setRoomCode("");
+    } catch (error) {
+      console.error("Could not join realtime quiz:", error);
+      setRealtimeError(error.message || "Unable to join this live quiz.");
+    }
+  };
+
+  const submitRealtimeAnswer = async (event) => {
+    event.preventDefault();
+    if (
+      !activeUser ||
+      !realtimeSession?.session_id ||
+      !realtimeState?.current_question ||
+      realtimeAnswerSubmitted
+    ) return;
+    setRealtimeError("");
+    try {
+      const question = realtimeState.current_question;
+      const answer = question.type === "true_false"
+        ? realtimeAnswer === "true"
+        : realtimeAnswer;
+      const response = await authenticatedFetch(
+        activeUser,
+        `/api/realtime/sessions/${encodeURIComponent(realtimeSession.session_id)}/answer`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ answer }),
+        },
+      );
+      await parseResponse(response);
+      setRealtimeState((current) => current ? {
+        ...current,
+        student_has_submitted: true,
+        student_submitted_answer: answer,
+      } : current);
+    } catch (error) {
+      console.error("Could not submit realtime answer:", error);
+      setRealtimeError(error.message || "Unable to submit your answer.");
+    }
+  };
+
+  const loadStudentResults = async (quiz) => {
+    if (!activeUser) return;
+    setResultsError("");
+    try {
+      const response = await authenticatedFetch(
+        activeUser,
+        `/api/student/quizzes/${encodeURIComponent(quiz.id)}/results`,
+      );
+      setStudentResults(await parseResponse(response));
+    } catch (error) {
+      console.error("Could not load student quiz results:", error);
+      setResultsError(error.message || "Unable to load quiz results.");
+    }
+  };
+
+  const loadRealtimeResults = async () => {
+    if (!activeUser || !realtimeSession?.session_id) return;
+    try {
+      const response = await authenticatedFetch(
+        activeUser,
+        `/api/realtime/sessions/${encodeURIComponent(realtimeSession.session_id)}/results`,
+      );
+      setRealtimeResults(await parseResponse(response));
+    } catch (error) {
+      console.error("Could not load realtime quiz results:", error);
+      setRealtimeError(error.message || "Unable to load live quiz results.");
+    }
+  };
+
+  const updateAnswer = (questionId, answer) => {
+    setAnswers((current) => ({ ...current, [questionId]: answer }));
+    setAnswersDirty(true);
+  };
+
   return (
     <PortalLayout
       role="student"
       pageClassName="page-student-quizzes"
       title="Available Quizzes"
-      description="Complete quizzes published for your class."
+      description="Complete assignments or join a live quiz hosted by your teacher."
     >
       <section className="student-quizzes" aria-labelledby="student-quizzes-heading">
         <div className="section-header">
@@ -292,6 +514,14 @@ export default function StudentQuizzes() {
                 <p className={`student-quiz-status status-${quiz.status}`} role="status">
                   {quiz.status.charAt(0).toUpperCase() + quiz.status.slice(1)}
                 </p>
+                {typeof quiz.attempts_remaining === "number" && (
+                  <p className="student-quiz-settings">
+                    Attempts used: {quiz.attempts_used ?? 0}
+                    {quiz.attempts_remaining > 0
+                      ? ` · ${quiz.attempts_remaining} remaining`
+                      : ""}
+                  </p>
+                )}
                 {quiz.status === "open" && (
                   <button
                     type="button"
@@ -299,7 +529,20 @@ export default function StudentQuizzes() {
                     disabled={isLoadingQuiz}
                     onClick={() => openQuiz(quiz.id)}
                   >
-                    {isLoadingQuiz ? "Loading quiz..." : "Answer Quiz"}
+                    {isLoadingQuiz
+                      ? "Loading quiz..."
+                      : quiz.has_in_progress_attempt
+                        ? "Resume Quiz"
+                        : "Start Quiz"}
+                  </button>
+                )}
+                {quiz.status === "answered" && quiz.results_released && (
+                  <button
+                    type="button"
+                    className="student-quizzes-retry"
+                    onClick={() => loadStudentResults(quiz)}
+                  >
+                    View Results
                   </button>
                 )}
               </article>
@@ -307,7 +550,221 @@ export default function StudentQuizzes() {
           </div>
         )}
 
+        <section className="student-realtime-join" aria-labelledby="student-realtime-title">
+          <div>
+            <h4 id="student-realtime-title">Join Realtime Quiz</h4>
+            <p>Enter the six-character room code shared by your teacher.</p>
+          </div>
+          <form onSubmit={joinRealtimeQuiz}>
+            <label>
+              Room code
+              <input
+                aria-label="Realtime room code"
+                autoCapitalize="characters"
+                maxLength={6}
+                value={roomCode}
+                onChange={(event) => setRoomCode(event.target.value.toUpperCase())}
+                placeholder="ABC123"
+              />
+            </label>
+            <button type="submit" className="primary-button" disabled={!roomCode.trim()}>
+              Join Quiz
+            </button>
+          </form>
+        </section>
+
+        {studentResults && (
+          <section className="student-quiz-results" aria-labelledby="student-results-title">
+            <header>
+              <h4 id="student-results-title">{studentResults.title} results</h4>
+              <button
+                type="button"
+                className="student-quizzes-retry"
+                onClick={() => setStudentResults(null)}
+              >
+                Close results
+              </button>
+            </header>
+            {studentResults.attempts.map((attempt) => (
+              <article key={attempt.attempt_id}>
+                <h5>
+                  Attempt {attempt.attempt_number}
+                  {attempt.attempt_id === studentResults.best_attempt_id ? " · Best" : ""}
+                </h5>
+                <p>
+                  Score: {attempt.score.earned_points}/{attempt.score.possible_points}
+                  {" · "}{attempt.score.percentage}%
+                  {attempt.score.passed === null
+                    ? ""
+                    : attempt.score.passed
+                      ? " · Passed"
+                      : " · Not passed"}
+                </p>
+                <ol>
+                  {attempt.questions.map((question) => (
+                    <li key={question.question_id}>
+                      <strong>{question.prompt}</strong>
+                      <span>
+                        {" "}Your answer: {question.student_answer || "No answer"}
+                        {" · "}{question.correctness.replaceAll("_", " ")}
+                      </span>
+                      {studentResults.answer_key_released && question.correct_answer !== null && (
+                        <span>Correct answer: {String(question.correct_answer)}</span>
+                      )}
+                      {question.explanation && <span>{question.explanation}</span>}
+                    </li>
+                  ))}
+                </ol>
+              </article>
+            ))}
+          </section>
+        )}
+        {resultsError && <p className="student-quizzes-state" role="alert">{resultsError}</p>}
+
+        {realtimeError && <p className="student-quizzes-state" role="alert">{realtimeError}</p>}
         {quizError && <p className="student-quizzes-state" role="alert">{quizError}</p>}
+
+        {realtimeSession && realtimeState && (
+          <section className="student-realtime-session" aria-labelledby="student-realtime-session-title">
+            <header>
+              <div>
+                <p className="student-realtime-eyebrow">Live quiz</p>
+                <h4 id="student-realtime-session-title">{realtimeState.title}</h4>
+                <p>
+                  {realtimeState.participant_count} participant
+                  {realtimeState.participant_count === 1 ? "" : "s"} ·{" "}
+                  {realtimeState.status} Â· {realtimeConnectionStatus}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="student-quizzes-retry"
+                onClick={() => {
+                  realtimeConnectionRef.current?.stop();
+                  setRealtimeSession(null);
+                  setRealtimeState(null);
+                  setRealtimeResults(null);
+                }}
+              >
+                Leave view
+              </button>
+            </header>
+            {realtimeState.status === "waiting" && (
+              <p role="status">You are in the lobby. Your teacher will start the quiz soon.</p>
+            )}
+            {realtimeState.current_question && realtimeState.status === "active" && (
+              <form className="student-realtime-question" onSubmit={submitRealtimeAnswer}>
+                <p>
+                  Question {realtimeState.current_question_index + 1} of {realtimeState.question_count}
+                </p>
+                {realtimeState.question_deadline && (
+                  <p className="student-quiz-timer" role="timer">
+                    Time left: {formatRemainingTime(Math.max(
+                      0,
+                      Math.ceil((new Date(realtimeState.question_deadline).getTime() - realtimeNow) / 1000),
+                    ))}
+                  </p>
+                )}
+                <h5>{realtimeState.current_question.prompt}</h5>
+                {realtimeState.current_question.type === "multiple_choice" ? (
+                  realtimeState.current_question.options.map((option) => (
+                    <label key={option}>
+                      <input
+                        type="radio"
+                        name="realtime-answer"
+                        value={option}
+                        checked={realtimeAnswer === option}
+                        disabled={realtimeAnswerSubmitted}
+                        onChange={(event) => setRealtimeAnswer(event.target.value)}
+                      />
+                      {option}
+                    </label>
+                  ))
+                ) : realtimeState.current_question.type === "true_false" ? (
+                  <select
+                    aria-label="Realtime quiz answer"
+                    value={realtimeAnswer}
+                    disabled={realtimeAnswerSubmitted}
+                    onChange={(event) => setRealtimeAnswer(event.target.value)}
+                  >
+                    <option value="">Select an answer</option>
+                    <option value="true">True</option>
+                    <option value="false">False</option>
+                  </select>
+                ) : (
+                  <input
+                    aria-label="Realtime quiz answer"
+                    value={realtimeAnswer}
+                    disabled={realtimeAnswerSubmitted}
+                    onChange={(event) => setRealtimeAnswer(event.target.value)}
+                  />
+                )}
+                <button
+                  type="submit"
+                  className="primary-button"
+                  disabled={
+                    realtimeAnswerSubmitted ||
+                    !realtimeAnswer ||
+                    (realtimeState.question_deadline &&
+                      new Date(realtimeState.question_deadline).getTime() <= realtimeNow)
+                  }
+                >
+                  {realtimeAnswerSubmitted ? "Answer received" : "Submit answer"}
+                </button>
+                {realtimeState.answer_revealed && (
+                  <p role="status">
+                    Correct answer: {String(realtimeState.correct_answer)}
+                    {" · "}Correct: {realtimeState.correct_responses}
+                    {" · "}Incorrect: {realtimeState.incorrect_responses}
+                  </p>
+                )}
+              </form>
+            )}
+            {realtimeState.status === "paused" && <p role="status">The quiz is paused by your teacher.</p>}
+            {["completed", "closed"].includes(realtimeState.status) && (
+              <div>
+                <p role="status">This live quiz has ended.</p>
+                <button type="button" className="primary-button" onClick={loadRealtimeResults}>
+                  View final results
+                </button>
+              </div>
+            )}
+            {realtimeState.leaderboard?.length > 0 && (
+              <ol className="student-realtime-leaderboard">
+                {realtimeState.leaderboard.map((participant, index) => (
+                  <li key={`${participant.rank}-${index}`}>
+                    <span>{participant.name}</span>
+                    <strong>{participant.score} points</strong>
+                  </li>
+                ))}
+              </ol>
+            )}
+            {realtimeResults && (
+              <section className="student-realtime-results" aria-label="Final realtime quiz results">
+                <h5>Your final results</h5>
+                {realtimeResults.participants.map((participant, index) => (
+                  <div key={`individual-${index}`}>
+                    <p>{participant.score} points · {participant.correct_count} correct · {participant.incorrect_count} incorrect · {participant.unanswered_count} unanswered</p>
+                    <p>Response time: {(participant.response_time_ms / 1000).toFixed(1)}s total · {(participant.average_response_time_ms / 1000).toFixed(1)}s average</p>
+                    <ol>{participant.question_results.map((question) => (
+                      <li key={question.question_number}>
+                        <strong>Q{question.question_number}: {question.is_correct ? "Correct" : question.unanswered ? "Unanswered" : "Incorrect"}</strong>
+                        <p>{question.prompt}</p>
+                        <p>Your answer: {question.submitted_answer == null ? "—" : String(question.submitted_answer)} · {question.points_awarded} points · {(question.response_time_ms / 1000).toFixed(1)}s</p>
+                        {realtimeResults.show_correct_answers && <p>Correct answer: {String(question.correct_answer)}{question.explanation ? ` · ${question.explanation}` : ""}</p>}
+                      </li>
+                    ))}</ol>
+                  </div>
+                ))}
+                {realtimeResults.leaderboard_visible && realtimeResults.leaderboard?.length > 0 && (
+                  <><h5>Final leaderboard</h5><ol>{realtimeResults.leaderboard.map((participant, index) => (
+                    <li key={`${participant.rank}-${index}`}><span>{participant.name}</span><strong>#{participant.rank} · {participant.score} points</strong></li>
+                  ))}</ol></>
+                )}
+              </section>
+            )}
+          </section>
+        )}
 
         {selectedQuiz && (
           <section className="student-quiz-taking" aria-labelledby="student-quiz-taking-title">
@@ -335,6 +792,15 @@ export default function StudentQuizzes() {
                   : "No time limit"}
                 {" · "}Passing score: {selectedQuiz.passing_score_percentage ?? 70}%
               </p>
+              <p className="student-quiz-save-status" role="status">
+                {isSavingAnswers
+                  ? "Saving answers..."
+                  : saveError
+                    ? saveError
+                    : savedAt
+                      ? `Saved at ${savedAt}`
+                      : "Your answers save automatically."}
+              </p>
             </header>
             <form onSubmit={submitQuiz}>
               {selectedQuiz.questions.map((question, index) => (
@@ -348,10 +814,8 @@ export default function StudentQuizzes() {
                           name={`question-${question.id}`}
                           value={option}
                           checked={answers[question.id] === option}
-                          onChange={(event) => setAnswers((current) => ({
-                            ...current,
-                            [question.id]: event.target.value,
-                          }))}
+                          disabled={remainingSeconds === 0}
+                          onChange={(event) => updateAnswer(question.id, event.target.value)}
                         />
                         {option}
                       </label>
@@ -360,10 +824,8 @@ export default function StudentQuizzes() {
                     <select
                       aria-label={`Answer question ${index + 1}`}
                       value={answers[question.id]}
-                      onChange={(event) => setAnswers((current) => ({
-                        ...current,
-                        [question.id]: event.target.value,
-                      }))}
+                      disabled={remainingSeconds === 0}
+                      onChange={(event) => updateAnswer(question.id, event.target.value)}
                     >
                       <option value="">Select an answer</option>
                       <option value="true">True</option>
@@ -373,19 +835,15 @@ export default function StudentQuizzes() {
                     <textarea
                       aria-label={`Answer question ${index + 1}`}
                       value={answers[question.id]}
-                      onChange={(event) => setAnswers((current) => ({
-                        ...current,
-                        [question.id]: event.target.value,
-                      }))}
+                      disabled={remainingSeconds === 0}
+                      onChange={(event) => updateAnswer(question.id, event.target.value)}
                     />
                   ) : (
                     <input
                       aria-label={`Answer question ${index + 1}`}
                       value={answers[question.id]}
-                      onChange={(event) => setAnswers((current) => ({
-                        ...current,
-                        [question.id]: event.target.value,
-                      }))}
+                      disabled={remainingSeconds === 0}
+                      onChange={(event) => updateAnswer(question.id, event.target.value)}
                     />
                   )}
                 </fieldset>

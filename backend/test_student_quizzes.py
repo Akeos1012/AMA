@@ -1,4 +1,5 @@
 import unittest
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,6 +8,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from app.api import quizzes
+from app.models.student_quiz import StudentQuizSubmissionRequest
+from app.services.lesson_quiz_service import delete_quiz_draft, unpublish_quiz
+from app.services.student_quiz_service import run_expiry_sweep, submit_student_quiz
 from test_lessons import FakeDatabase, NOW
 
 
@@ -138,7 +142,12 @@ class StudentQuizApiTests(unittest.TestCase):
                     "evidence": {"quote": "private", "block_index": 0},
                 },
             ],
-            "validation_report": {"status": "passed"},
+            "validation_report": {
+                "status": "passed",
+                "is_valid": True,
+                "grounding_passed": True,
+                "correctness_passed": True,
+            },
             "model_id": "private-model",
             "created_at": NOW,
             "updated_at": NOW,
@@ -160,6 +169,58 @@ class StudentQuizApiTests(unittest.TestCase):
         ids = [quiz["id"] for quiz in response.json()]
         self.assertNotIn("quiz-draft", ids)
         self.assertNotIn("quiz-other-class", ids)
+
+    def test_draft_deletion_is_blocked_by_submitted_or_in_progress_attempts(self):
+        delete_attempt = {
+            "quiz_id": "quiz-draft",
+            "student_uid": "student-1",
+            "answers": [],
+        }
+        self.database.collection("quiz_attempts").documents["submitted"] = delete_attempt
+        with self.assertRaises(HTTPException) as submitted:
+            delete_quiz_draft(self.database, "quiz-draft", "teacher-1")
+        self.assertEqual(submitted.exception.status_code, 409)
+
+        self.database.collection("quiz_attempts").documents.clear()
+        self.database.collection("quiz_attempt_drafts").documents["in-progress"] = {
+            "quiz_id": "quiz-draft",
+            "student_uid": "student-1",
+            "status": "in_progress",
+        }
+        with self.assertRaises(HTTPException) as in_progress:
+            delete_quiz_draft(self.database, "quiz-draft", "teacher-1")
+        self.assertEqual(in_progress.exception.status_code, 409)
+
+    def test_unpublished_quiz_is_not_available_to_students(self):
+        self.database.documents["quizzes"]["quiz-published"].update(
+            {
+                "opening_at": NOW - timedelta(hours=2),
+                "closing_at": NOW - timedelta(hours=1),
+            }
+        )
+
+        with patch("app.services.lesson_quiz_service.utc_now", return_value=NOW):
+            unpublish_quiz(self.database, "quiz-published", "teacher-1")
+
+        listed = self.client.get("/api/student/quizzes", headers=self.headers())
+        detail = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.assertNotIn("quiz-published", [quiz["id"] for quiz in listed.json()])
+        self.assertEqual(detail.status_code, 404)
+        submission = self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers(),
+            json={
+                "answers": [
+                    {"question_id": 0, "answer": "Mitochondria"},
+                    {"question_id": 1, "answer": "ATP stores usable energy."},
+                ]
+            },
+        )
+        self.assertEqual(submission.status_code, 404)
+        self.assertEqual(self.database.collection("quiz_attempts").documents, {})
 
     def test_student_can_get_authorized_quiz_detail(self):
         response = self.client.get(
@@ -369,7 +430,12 @@ class StudentQuizApiTests(unittest.TestCase):
             json=answers,
         )
         self.assertEqual(submitted.status_code, 200)
-        self.assertEqual(submitted.json(), {"id": "quiz-published", "status": "answered"})
+        self.assertEqual(
+            submitted.json()["status"],
+            "answered",
+        )
+        self.assertEqual(submitted.json()["attempt_number"], 1)
+        self.assertTrue(submitted.json()["attempt_id"])
 
         listed = self.client.get("/api/student/quizzes", headers=self.headers())
         self.assertEqual(listed.json()[0]["status"], "answered")
@@ -386,6 +452,256 @@ class StudentQuizApiTests(unittest.TestCase):
             json=answers,
         )
         self.assertEqual(duplicate.status_code, 409)
+
+    @patch("app.services.student_quiz_service.utc_now")
+    def test_assignment_attempt_answers_resume_and_max_attempts_apply(self, mock_now):
+        mock_now.return_value = NOW
+        self.database.documents["quizzes"]["quiz-published"]["max_attempts"] = 2
+        opened = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.assertEqual(opened.status_code, 200)
+        first_attempt_id = opened.json()["attempt_id"]
+        saved = self.client.put(
+            f"/api/student/quizzes/quiz-published/attempts/{first_attempt_id}",
+            headers=self.headers(),
+            json={"answers": [{"question_id": 0, "answer": "Mitochondria"}]},
+        )
+        self.assertEqual(saved.status_code, 200)
+
+        resumed = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.assertEqual(resumed.status_code, 200)
+        self.assertEqual(resumed.json()["attempt_id"], first_attempt_id)
+        self.assertEqual(
+            resumed.json()["saved_answers"],
+            [{"question_id": 0, "answer": "Mitochondria"}],
+        )
+        submitted = self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers(),
+            json={
+                "attempt_id": first_attempt_id,
+                "answers": [
+                    {"question_id": 0, "answer": "Mitochondria"},
+                    {"question_id": 1, "answer": "ATP"},
+                ],
+            },
+        )
+        self.assertEqual(submitted.status_code, 200)
+        second_attempt = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.assertEqual(second_attempt.status_code, 200)
+        self.assertNotEqual(second_attempt.json()["attempt_id"], first_attempt_id)
+        self.assertEqual(second_attempt.json()["attempt_number"], 2)
+
+    @patch("app.services.student_quiz_service.utc_now", return_value=NOW)
+    def test_teacher_results_select_highest_of_multiple_attempts(self, _mock_now):
+        self.database.documents["quizzes"]["quiz-published"]["max_attempts"] = 2
+        attempt_ids = []
+        for selected_answer in ("Ribosome", "Mitochondria"):
+            opened = self.client.get(
+                "/api/student/quizzes/quiz-published",
+                headers=self.headers(),
+            )
+            attempt_id = opened.json()["attempt_id"]
+            attempt_ids.append(attempt_id)
+            submitted = self.client.post(
+                "/api/student/quizzes/quiz-published/submit",
+                headers=self.headers(),
+                json={
+                    "attempt_id": attempt_id,
+                    "answers": [
+                        {"question_id": 0, "answer": selected_answer},
+                        {"question_id": 1, "answer": "Energy is stored in ATP."},
+                    ],
+                },
+            )
+            self.assertEqual(submitted.status_code, 200)
+
+        results = self.client.get(
+            "/api/quizzes/quiz-published/results",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(results.status_code, 200)
+        student = results.json()["students"][0]
+        self.assertEqual(student["attempt_count"], 2)
+        self.assertEqual(student["best_attempt_id"], attempt_ids[1])
+        selected = self.client.get(
+            f"/api/quizzes/quiz-published/results/student-1?attempt_id={attempt_ids[0]}",
+            headers=self.headers("teacher-1"),
+        )
+        self.assertEqual(selected.status_code, 200)
+        self.assertEqual(selected.json()["attempt_id"], attempt_ids[0])
+
+    @patch("app.services.student_quiz_service.utc_now")
+    def test_expiry_worker_auto_submits_saved_attempt_and_releases_student_results(self, mock_now):
+        mock_now.return_value = NOW
+        quiz = self.database.documents["quizzes"]["quiz-published"]
+        quiz.update({"time_limit_minutes": 1, "max_attempts": 1})
+        opened = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        attempt_id = opened.json()["attempt_id"]
+        self.client.put(
+            f"/api/student/quizzes/quiz-published/attempts/{attempt_id}",
+            headers=self.headers(),
+            json={"answers": [{"question_id": 0, "answer": "Mitochondria"}]},
+        )
+
+        mock_now.return_value = NOW + timedelta(minutes=1, seconds=1)
+        self.assertEqual(run_expiry_sweep(self.database), 1)
+        attempt = self.database.documents["quiz_attempts"][attempt_id]
+        self.assertTrue(attempt["auto_submitted"])
+        self.assertEqual(attempt["answers"][1]["answer"], "")
+        self.assertEqual(
+            self.client.get("/api/student/quizzes", headers=self.headers()).json()[0]["status"],
+            "answered",
+        )
+
+        quiz.update({"results_released": True, "answer_key_released": True})
+        results = self.client.get(
+            "/api/student/quizzes/quiz-published/results",
+            headers=self.headers(),
+        )
+        self.assertEqual(results.status_code, 200)
+        self.assertTrue(results.json()["answer_key_released"])
+        self.assertEqual(
+            results.json()["attempts"][0]["questions"][1]["correctness"],
+            "not_submitted",
+        )
+
+    @patch("app.services.student_quiz_service.utc_now", return_value=NOW)
+    def test_teacher_controls_student_result_and_answer_key_release(self, _mock_now):
+        opened = self.client.get(
+            "/api/student/quizzes/quiz-published",
+            headers=self.headers(),
+        )
+        self.client.post(
+            "/api/student/quizzes/quiz-published/submit",
+            headers=self.headers(),
+            json={
+                "attempt_id": opened.json()["attempt_id"],
+                "answers": [
+                    {"question_id": 0, "answer": "Mitochondria"},
+                    {"question_id": 1, "answer": "ATP stores usable energy."},
+                ],
+            },
+        )
+        hidden = self.client.get(
+            "/api/student/quizzes/quiz-published/results",
+            headers=self.headers(),
+        )
+        self.assertEqual(hidden.status_code, 403)
+
+        released = self.client.put(
+            "/api/quizzes/quiz-published/results/visibility",
+            headers=self.headers("teacher-1"),
+            json={"results_released": True, "answer_key_released": False},
+        )
+        self.assertEqual(released.status_code, 200)
+        student_results = self.client.get(
+            "/api/student/quizzes/quiz-published/results",
+            headers=self.headers(),
+        )
+        self.assertEqual(student_results.status_code, 200)
+        self.assertFalse(student_results.json()["answer_key_released"])
+        self.assertIsNone(
+            student_results.json()["attempts"][0]["questions"][0]["correct_answer"]
+        )
+
+        self.client.put(
+            "/api/quizzes/quiz-published/results/visibility",
+            headers=self.headers("teacher-1"),
+            json={"results_released": True, "answer_key_released": True},
+        )
+        released_results = self.client.get(
+            "/api/student/quizzes/quiz-published/results",
+            headers=self.headers(),
+        )
+        self.assertEqual(
+            released_results.json()["attempts"][0]["questions"][0]["correct_answer"],
+            "Mitochondria",
+        )
+
+    def test_submission_and_unpublish_are_serialized(self):
+        quiz = self.database.documents["quizzes"]["quiz-published"]
+        quiz.update(
+            {
+                "opening_at": NOW - timedelta(hours=1),
+                "closing_at": NOW,
+            }
+        )
+        self.database.transaction_barrier = threading.Barrier(2)
+        submission = StudentQuizSubmissionRequest(
+            answers=[
+                {"question_id": 0, "answer": "Mitochondria"},
+                {"question_id": 1, "answer": "ATP stores usable energy."},
+            ]
+        )
+        outcomes = {}
+
+        def submit():
+            try:
+                submit_student_quiz(
+                    self.database,
+                    "quiz-published",
+                    "student-1",
+                    submission,
+                )
+                outcomes["submission"] = "success"
+            except HTTPException as error:
+                outcomes["submission"] = error.status_code
+            except Exception as error:
+                outcomes["submission"] = error
+
+        def unpublish():
+            try:
+                with patch(
+                    "app.services.lesson_quiz_service.utc_now",
+                    return_value=NOW + timedelta(seconds=1),
+                ):
+                    unpublish_quiz(self.database, "quiz-published", "teacher-1")
+                outcomes["unpublish"] = "success"
+            except HTTPException as error:
+                outcomes["unpublish"] = error.status_code
+            except Exception as error:
+                outcomes["unpublish"] = error
+
+        with patch(
+            "app.services.student_quiz_service.utc_now",
+            return_value=NOW - timedelta(seconds=1),
+        ):
+            submission_thread = threading.Thread(target=submit)
+            unpublish_thread = threading.Thread(target=unpublish)
+            submission_thread.start()
+            unpublish_thread.start()
+            submission_thread.join(timeout=10)
+            unpublish_thread.join(timeout=10)
+
+        self.assertFalse(submission_thread.is_alive())
+        self.assertFalse(unpublish_thread.is_alive())
+        self.assertNotIsInstance(outcomes.get("submission"), Exception)
+        self.assertNotIsInstance(outcomes.get("unpublish"), Exception)
+        attempts = self.database.collection("quiz_attempts").where(
+            "quiz_id", "==", "quiz-published"
+        ).stream()
+        stored_status = self.database.documents["quizzes"]["quiz-published"]["status"]
+        if stored_status == "draft":
+            self.assertEqual(outcomes["unpublish"], "success")
+            self.assertNotEqual(outcomes["submission"], "success")
+            self.assertEqual(attempts, [])
+        else:
+            self.assertEqual(stored_status, "published")
+            self.assertEqual(outcomes["submission"], "success")
+            self.assertNotEqual(outcomes["unpublish"], "success")
+            self.assertEqual(len(attempts), 1)
 
     @patch("app.services.student_quiz_service.utc_now")
     def test_submission_after_closing_time_is_rejected(self, mock_now):

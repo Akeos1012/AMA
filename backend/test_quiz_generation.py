@@ -1,6 +1,6 @@
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pydantic import ValidationError
 
 from app.models.generation import (
@@ -1748,7 +1748,7 @@ from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
-from test_lessons import FakeDatabase, NOW
+from test_lessons import FakeDatabase, FakeSnapshot, FakeTransaction, NOW
 from app.api import lessons
 from app.models.generation import GenerateQuizRequestBody, OrchestrationResult
 
@@ -1881,7 +1881,15 @@ class TestQuizGenerationAPI(unittest.TestCase):
 
         self.client = TestClient(self.app)
 
-    def seed_quiz(self, quiz_id="quiz-1", teacher_id="teacher-1", status="draft", include_metadata=True):
+    def seed_quiz(
+        self,
+        quiz_id="quiz-1",
+        teacher_id="teacher-1",
+        status="draft",
+        include_metadata=True,
+        opening_at=None,
+        closing_at=None,
+    ):
         quiz = {
             "lesson_id": "lesson-1",
             "class_id": "class-1",
@@ -1916,7 +1924,13 @@ class TestQuizGenerationAPI(unittest.TestCase):
             "published_at": NOW if status == "published" else None,
         }
         if include_metadata:
-            quiz.update({"description": None, "opening_at": None, "closing_at": None})
+            quiz.update(
+                {
+                    "description": None,
+                    "opening_at": opening_at,
+                    "closing_at": closing_at,
+                }
+            )
         self.database.collection("quizzes").documents[quiz_id] = quiz
         return quiz
 
@@ -1931,6 +1945,7 @@ class TestQuizGenerationAPI(unittest.TestCase):
         }
 
     def mock_verify_token(self, request: Request):
+        request.state.request_id = request.headers.get("x-request-id", "test-request-id")
         auth_header = request.headers.get("authorization", "")
         if not auth_header.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="Missing bearer token")
@@ -2138,16 +2153,8 @@ class TestQuizGenerationAPI(unittest.TestCase):
 
         self.assertEqual(res.status_code, 403)
 
-    def test_teacher_can_delete_owned_draft_without_deleting_attempts(self):
+    def test_teacher_can_delete_owned_draft_without_attempts(self):
         self.seed_quiz()
-        attempt = {
-            "quiz_id": "quiz-1",
-            "student_uid": "student-1",
-            "answers": [{"question_id": 0, "answer": "Mitochondria"}],
-        }
-        self.database.collection("quiz_attempts").documents[
-            "attempt-1"
-        ] = attempt.copy()
 
         response = self.client.delete(
             "/quizzes/quiz-1",
@@ -2157,6 +2164,25 @@ class TestQuizGenerationAPI(unittest.TestCase):
         self.assertEqual(response.status_code, 204)
         self.assertEqual(response.content, b"")
         self.assertNotIn("quiz-1", self.database.collection("quizzes").documents)
+
+    def test_draft_with_existing_attempt_cannot_be_deleted(self):
+        self.seed_quiz()
+        attempt = {
+            "quiz_id": "quiz-1",
+            "student_uid": "student-1",
+            "answers": [{"question_id": 0, "answer": "Mitochondria"}],
+            "submitted_at": NOW,
+        }
+        self.database.collection("quiz_attempts").documents["attempt-1"] = attempt.copy()
+        before = self.database.documents["quizzes"]["quiz-1"].copy()
+
+        response = self.client.delete(
+            "/quizzes/quiz-1",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"], before)
         self.assertEqual(
             self.database.collection("quiz_attempts").documents["attempt-1"],
             attempt,
@@ -2313,6 +2339,235 @@ class TestQuizGenerationAPI(unittest.TestCase):
         self.assertEqual(stored["questions"][0]["correct_answer"], "Mitochondria")
         self.assertEqual(stored["published_at"], NOW)
         self.assertEqual(stored["updated_at"], NOW)
+
+    def test_teacher_can_unpublish_scheduled_quiz_without_attempts_and_preserves_data(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW + timedelta(hours=1),
+            closing_at=NOW + timedelta(hours=2),
+        )
+        self.database.documents["quizzes"]["quiz-1"].update(
+            {
+                "published_title": "Scheduled copy",
+                "published_description": "Published description",
+                "target_class_id": "class-1",
+                "published_grade_level": "Grade 1",
+                "published_section": "A",
+                "published_by": "teacher-1",
+                "student_instructions": "Answer every question.",
+                "time_limit_minutes": 15,
+                "passing_score_percentage": 80,
+                "difficulty": "hard",
+            }
+        )
+        before = self.database.documents["quizzes"]["quiz-1"].copy()
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "draft")
+        expected = before.copy()
+        expected.update({"status": "draft", "updated_at": NOW})
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"], expected)
+
+    def test_teacher_can_unpublish_closed_quiz_without_attempts(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW - timedelta(hours=2),
+            closing_at=NOW - timedelta(hours=1),
+        )
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "draft")
+
+    def test_unpublish_consumes_generator_document_read(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW + timedelta(hours=1),
+            closing_at=NOW + timedelta(hours=2),
+        )
+
+        class GeneratorDocumentReadTransaction(FakeTransaction):
+            def get(self, reference):
+                result = super().get(reference)
+                if isinstance(result, FakeSnapshot):
+                    return iter((result,))
+                return result
+
+        with patch.object(
+            self.database,
+            "transaction",
+            return_value=GeneratorDocumentReadTransaction(self.database),
+        ):
+            response = self.client.post(
+                "/quizzes/quiz-1/unpublish",
+                headers={"Authorization": "Bearer teacher-1"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "draft")
+        self.assertEqual(
+            self.database.documents["quizzes"]["quiz-1"]["status"],
+            "draft",
+        )
+
+    def test_open_quiz_cannot_be_unpublished(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW - timedelta(hours=1),
+            closing_at=NOW + timedelta(hours=1),
+        )
+        before = self.database.documents["quizzes"]["quiz-1"].copy()
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"], before)
+
+    def test_quiz_with_attempt_cannot_be_unpublished_or_lose_results(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW - timedelta(hours=2),
+            closing_at=NOW - timedelta(hours=1),
+        )
+        attempt = {
+            "quiz_id": "quiz-1",
+            "student_uid": "student-1",
+            "answers": [{"question_id": 0, "answer": "Mitochondria"}],
+            "submitted_at": NOW,
+        }
+        self.database.collection("quiz_attempts").documents["attempt-1"] = attempt.copy()
+        before = self.database.documents["quizzes"]["quiz-1"].copy()
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"], before)
+        self.assertEqual(
+            self.database.collection("quiz_attempts").documents["attempt-1"],
+            attempt,
+        )
+
+    def test_draft_cannot_be_unpublished(self):
+        self.seed_quiz(status="draft")
+        before = self.database.documents["quizzes"]["quiz-1"].copy()
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"], before)
+
+    def test_teacher_cannot_unpublish_another_teachers_quiz(self):
+        self.seed_quiz(
+            teacher_id="teacher-2",
+            status="published",
+            opening_at=NOW - timedelta(hours=2),
+            closing_at=NOW - timedelta(hours=1),
+        )
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.database.documents["quizzes"]["quiz-1"]["status"], "published")
+
+    def test_student_cannot_unpublish_quiz(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW - timedelta(hours=2),
+            closing_at=NOW - timedelta(hours=1),
+        )
+
+        response = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer student-1"},
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_missing_authentication_cannot_unpublish_quiz(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW + timedelta(hours=1),
+            closing_at=NOW + timedelta(hours=2),
+        )
+
+        response = self.client.post("/quizzes/quiz-1/unpublish")
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_unpublish_transaction_failure_logs_traceback_with_request_id(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW + timedelta(hours=1),
+            closing_at=NOW + timedelta(hours=2),
+        )
+        request_id = "quiz-unpublish-regression-123"
+
+        class FailingCommitTransaction(FakeTransaction):
+            def _commit(self):
+                raise RuntimeError("private Firestore commit diagnostic")
+
+        with patch.object(
+            self.database,
+            "transaction",
+            return_value=FailingCommitTransaction(self.database),
+        ):
+            with self.assertLogs("app.api.lessons", level="ERROR") as captured:
+                response = self.client.post(
+                    "/quizzes/quiz-1/unpublish",
+                    headers={
+                        "Authorization": "Bearer teacher-1",
+                        "X-Request-ID": request_id,
+                    },
+                )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"detail": "Failed to unpublish quiz."})
+        logged = "\n".join(captured.output)
+        self.assertIn(request_id, logged)
+        self.assertIn("RuntimeError: private Firestore commit diagnostic", logged)
+
+    def test_unpublished_draft_uses_existing_publish_validation_path(self):
+        self.seed_quiz(
+            status="published",
+            opening_at=NOW + timedelta(hours=1),
+            closing_at=NOW + timedelta(hours=2),
+        )
+
+        unpublished = self.client.post(
+            "/quizzes/quiz-1/unpublish",
+            headers={"Authorization": "Bearer teacher-1"},
+        )
+        self.assertEqual(unpublished.status_code, 200)
+
+        republished = self.client.post(
+            "/quizzes/quiz-1/publish",
+            headers={"Authorization": "Bearer teacher-1"},
+            json=self.publish_payload(),
+        )
+
+        self.assertEqual(republished.status_code, 200)
+        self.assertEqual(republished.json()["status"], "published")
 
     def test_student_cannot_publish_quiz(self):
         self.seed_quiz()

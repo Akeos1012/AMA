@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import HTTPException
-from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+from google.cloud.firestore_v1 import FieldFilter, SERVER_TIMESTAMP
 from pydantic import ValidationError
 
 from app.models.lesson import (
@@ -106,7 +106,7 @@ def list_lessons(
     if role == "teacher":
         documents = (
             database.collection(LESSON_COLLECTION)
-            .where("teacher_id", "==", uid)
+        .where(filter=FieldFilter("teacher_id", "==", uid))
             .stream()
         )
         return [
@@ -123,8 +123,8 @@ def list_lessons(
 
     memberships = (
         database.collection(MEMBERSHIP_COLLECTION)
-        .where("student_uid", "==", uid)
-        .where("status", "==", "active")
+        .where(filter=FieldFilter("student_uid", "==", uid))
+        .where(filter=FieldFilter("status", "==", "active"))
         .stream()
     )
     active_class_ids = {
@@ -139,8 +139,8 @@ def list_lessons(
     for class_id in active_class_ids:
         documents = (
             database.collection(LESSON_COLLECTION)
-            .where("class_id", "==", class_id)
-            .where("status", "==", "published")
+        .where(filter=FieldFilter("class_id", "==", class_id))
+        .where(filter=FieldFilter("status", "==", "published"))
             .stream()
         )
         for document in documents:

@@ -1,23 +1,29 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any
 
 from fastapi import HTTPException, status
-from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+from google.cloud.firestore_v1 import FieldFilter, SERVER_TIMESTAMP
 
 from app.models.quiz_results import (
     QuizEssayGradeRequest,
+    QuizAttemptOption,
     QuizResultQuestion,
     QuizResultsResponse,
     QuizRubricCriterionResult,
     QuizResultScore,
     QuizStudentResultDetail,
     QuizStudentResultSummary,
+    StudentQuizAttemptQuestionResult,
+    StudentQuizAttemptResult,
+    StudentQuizResultsResponse,
 )
+from app.models.generation import QuizResultVisibilityUpdateRequest
 from app.services.lesson_access_service import (
     require_active_class,
     teacher_can_manage_lesson,
 )
+from app.services.student_quiz_service import _student_can_access_quiz
 from app.validation.lesson_validation import validate_document_id
 
 
@@ -34,7 +40,7 @@ def _teacher_quiz(database: Any, quiz_id: str, teacher_uid: str) -> dict[str, An
         raise HTTPException(status_code=404, detail="Quiz not found.")
 
     quiz = snapshot.to_dict() or {}
-    if quiz.get("status") != "published" or quiz.get("teacher_id") != teacher_uid:
+    if quiz.get("status") not in {"published", "draft"} or quiz.get("teacher_id") != teacher_uid:
         raise HTTPException(status_code=404, detail="Quiz not found.")
 
     class_id = quiz.get("target_class_id")
@@ -65,7 +71,7 @@ def _teacher_quiz(database: Any, quiz_id: str, teacher_uid: str) -> dict[str, An
 def _active_roster(database: Any, class_id: str) -> list[tuple[str, str]]:
     memberships = (
         database.collection(MEMBERSHIP_COLLECTION)
-        .where("class_id", "==", class_id)
+        .where(filter=FieldFilter("class_id", "==", class_id))
         .stream()
     )
     student_uids: set[str] = set()
@@ -109,13 +115,16 @@ def _quiz_questions(quiz: dict[str, Any]) -> list[dict[str, Any]]:
     return questions
 
 
-def _attempts_by_student(database: Any, quiz_id: str) -> dict[str, dict[str, Any]]:
+def _attempts_by_student(
+    database: Any,
+    quiz_id: str,
+) -> dict[str, list[tuple[str, dict[str, Any]]]]:
     attempts = (
         database.collection(ATTEMPT_COLLECTION)
-        .where("quiz_id", "==", quiz_id)
+        .where(filter=FieldFilter("quiz_id", "==", quiz_id))
         .stream()
     )
-    results: dict[str, dict[str, Any]] = {}
+    results: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for attempt in attempts:
         data = attempt.to_dict() or {}
         student_uid = data.get("student_uid")
@@ -124,12 +133,7 @@ def _attempts_by_student(database: Any, quiz_id: str) -> dict[str, dict[str, Any
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Stored quiz result data is invalid.",
             )
-        if student_uid in results:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Stored quiz result data is invalid.",
-            )
-        results[student_uid] = data
+        results.setdefault(student_uid, []).append((attempt.id, data))
     return results
 
 
@@ -188,22 +192,27 @@ def _score_attempt(
         correct_answer: str | bool | None = None
         rubric_results: list[QuizRubricCriterionResult] = []
 
+        is_answered = answer is not None and answer != ""
         if question_type == "multiple_choice":
             correct_answer = question.get("correct_answer")
-            if not isinstance(correct_answer, str) or not isinstance(answer, str):
+            if not isinstance(correct_answer, str) or (
+                is_answered and not isinstance(answer, str)
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Stored quiz data is invalid.",
                 )
-            correct = isinstance(correct_answer, str) and answer == correct_answer
+            correct = is_answered and answer == correct_answer
         elif question_type == "true_false":
             correct_answer = question.get("correct_answer")
-            if type(correct_answer) is not bool or type(answer) is not bool:
+            if type(correct_answer) is not bool or (
+                is_answered and type(answer) is not bool
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Stored quiz data is invalid.",
                 )
-            correct = answer == correct_answer
+            correct = is_answered and answer == correct_answer
         elif question_type == "identification":
             correct_answer = question.get("correct_answer")
             alternatives = question.get("accepted_alternatives", [])
@@ -211,7 +220,7 @@ def _score_attempt(
                 not isinstance(correct_answer, str)
                 or not isinstance(alternatives, list)
                 or any(not isinstance(item, str) for item in alternatives)
-                or not isinstance(answer, str)
+                or (is_answered and not isinstance(answer, str))
             ):
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -221,7 +230,7 @@ def _score_attempt(
                 _normalize_identification(correct_answer),
                 *(_normalize_identification(item) for item in alternatives),
             }
-            correct = _normalize_identification(answer) in accepted
+            correct = is_answered and _normalize_identification(answer) in accepted
         elif question_type == "essay":
             rubric = question.get("rubric")
             if (
@@ -235,7 +244,13 @@ def _score_attempt(
                 )
             question_possible = len(rubric)
             grades = saved_essay_grades.get(str(question_id))
-            if grades is None:
+            if not is_answered:
+                correctness = "not_submitted"
+                rubric_results = [
+                    QuizRubricCriterionResult(criterion=item, met=None)
+                    for item in rubric
+                ]
+            elif grades is None:
                 pending_essay_count += 1
                 correctness = "pending"
                 rubric_results = [
@@ -277,7 +292,13 @@ def _score_attempt(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Stored quiz data is invalid.",
                 )
-            correctness = "correct" if correct else "incorrect"
+            correctness = (
+                "not_submitted"
+                if not is_answered
+                else "correct"
+                if correct
+                else "incorrect"
+            )
             question_earned = int(correct)
         prompt = question.get("prompt")
         if not isinstance(prompt, str):
@@ -330,6 +351,9 @@ def _score_attempt(
         submitted=True,
         submitted_at=submitted_at,
         score=score,
+        attempt_count=1,
+        best_attempt_id=attempt.get("attempt_id"),
+        best_attempt_number=attempt.get("attempt_number", 1),
     )
     return summary, result_questions
 
@@ -338,7 +362,10 @@ def _roster_and_attempts(
     database: Any,
     quiz_id: str,
     quiz: dict[str, Any],
-) -> tuple[list[tuple[str, str]], dict[str, dict[str, Any]]]:
+) -> tuple[
+    list[tuple[str, str]],
+    dict[str, list[tuple[str, dict[str, Any]]]],
+]:
     roster = _active_roster(database, quiz["target_class_id"])
     attempts = _attempts_by_student(database, quiz_id)
     active_uids = {student_uid for student_uid, _ in roster}
@@ -359,8 +386,14 @@ def list_quiz_results(
     roster, attempts = _roster_and_attempts(database, quiz_id, quiz)
     students: list[QuizStudentResultSummary] = []
     for student_uid, name in roster:
-        attempt = attempts.get(student_uid)
-        if attempt is None:
+        student_attempts = sorted(
+            attempts.get(student_uid, []),
+            key=lambda item: (
+                item[1].get("attempt_number", 1),
+                item[0],
+            ),
+        )
+        if not student_attempts:
             students.append(
                 QuizStudentResultSummary(
                     student_uid=student_uid,
@@ -369,12 +402,45 @@ def list_quiz_results(
                 )
             )
         else:
-            summary, _ = _score_attempt(
-                quiz, attempt, student_uid, name
+            scored_attempts = [
+                (
+                    attempt_id,
+                    attempt,
+                    *_score_attempt(quiz, attempt, student_uid, name),
+                )
+                for attempt_id, attempt in student_attempts
+            ]
+            best_attempt = max(
+                scored_attempts,
+                key=lambda item: (
+                    item[2].score.percentage if item[2].score else -1,
+                    item[1].get("submitted_at")
+                    or datetime.min.replace(tzinfo=timezone.utc),
+                    item[1].get("attempt_number", 1),
+                ),
             )
-            students.append(summary)
+            best_summary = best_attempt[2]
+            students.append(
+                best_summary.model_copy(
+                    update={
+                        "attempt_count": len(student_attempts),
+                        "best_attempt_id": best_attempt[0],
+                        "best_attempt_number": best_attempt[1].get(
+                            "attempt_number", 1
+                        ),
+                        "attempts": [
+                            QuizAttemptOption(
+                                attempt_id=attempt_id,
+                                attempt_number=attempt.get("attempt_number", 1),
+                                submitted_at=attempt.get("submitted_at"),
+                            )
+                            for attempt_id, attempt in student_attempts
+                        ],
+                    }
+                )
+            )
 
-    submitted_count = len(attempts)
+    submitted_count = sum(bool(attempts.get(student_uid)) for student_uid, _ in roster)
     total_students = len(roster)
     return QuizResultsResponse(
         quiz_id=quiz_id,
@@ -397,22 +463,189 @@ def get_student_quiz_result(
     quiz_id: str,
     student_uid: str,
     teacher_uid: str,
+    attempt_id: str | None = None,
 ) -> QuizStudentResultDetail:
     quiz = _teacher_quiz(database, quiz_id, teacher_uid)
     quiz_id = validate_document_id(quiz_id, "quiz ID")
     roster, attempts = _roster_and_attempts(database, quiz_id, quiz)
     name_by_uid = dict(roster)
-    attempt = attempts.get(student_uid)
-    if attempt is None or student_uid not in name_by_uid:
+    student_attempts = attempts.get(student_uid, [])
+    if not student_attempts or student_uid not in name_by_uid:
         raise HTTPException(status_code=404, detail="Quiz submission not found.")
+    summaries = [
+        (
+            attempt_id_value,
+            attempt,
+            _score_attempt(quiz, attempt, student_uid, name_by_uid[student_uid])[0],
+        )
+        for attempt_id_value, attempt in student_attempts
+    ]
+    best_candidate = max(
+        summaries,
+        key=lambda item: (
+            item[2].score.percentage if item[2].score else -1,
+            item[1].get("submitted_at")
+            or datetime.min.replace(tzinfo=timezone.utc),
+            item[1].get("attempt_number", 1),
+        ),
+    )
+    if attempt_id is not None:
+        selected = next(
+            (item for item in student_attempts if item[0] == attempt_id),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(status_code=404, detail="Quiz submission not found.")
+    else:
+        selected = (best_candidate[0], best_candidate[1])
+    selected_attempt_id, attempt = selected
     summary, questions = _score_attempt(
         quiz, attempt, student_uid, name_by_uid[student_uid]
+    )
+    summary = summary.model_copy(
+        update={
+            "attempt_count": len(student_attempts),
+            "best_attempt_id": best_candidate[0],
+            "best_attempt_number": best_candidate[1].get("attempt_number", 1),
+            "attempts": [
+                QuizAttemptOption(
+                    attempt_id=other_id,
+                    attempt_number=other_attempt.get("attempt_number", 1),
+                    submitted_at=other_attempt.get("submitted_at"),
+                )
+                for other_id, other_attempt in student_attempts
+            ],
+        }
     )
     return QuizStudentResultDetail(
         quiz_id=quiz_id,
         title=_quiz_title(quiz),
         student=summary,
         questions=questions,
+        attempt_id=selected_attempt_id,
+        attempt_number=attempt.get("attempt_number", 1),
+    )
+
+
+def update_quiz_result_visibility(
+    database: Any,
+    quiz_id: str,
+    teacher_uid: str,
+    request: QuizResultVisibilityUpdateRequest,
+) -> QuizResultVisibilityUpdateRequest:
+    quiz_id = validate_document_id(quiz_id, "quiz ID")
+    _teacher_quiz(database, quiz_id, teacher_uid)
+    database.collection(QUIZ_COLLECTION).document(quiz_id).update(
+        {
+            "results_released": request.results_released,
+            "answer_key_released": request.answer_key_released,
+            "updated_at": SERVER_TIMESTAMP,
+        }
+    )
+    return request
+
+
+def get_student_quiz_results(
+    database: Any,
+    quiz_id: str,
+    student_uid: str,
+) -> StudentQuizResultsResponse:
+    quiz_id = validate_document_id(quiz_id, "quiz ID")
+    snapshot = database.collection(QUIZ_COLLECTION).document(quiz_id).get()
+    if not snapshot.exists:
+        raise HTTPException(status_code=404, detail="Quiz not found.")
+    quiz = snapshot.to_dict() or {}
+    if not _student_can_access_quiz(
+        database,
+        student_uid,
+        quiz,
+        require_published=False,
+    ):
+        raise HTTPException(status_code=404, detail="Quiz not found.")
+    if quiz.get("results_released") is not True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Quiz results have not been released.",
+        )
+
+    answer_key_released = quiz.get("answer_key_released") is True
+    attempt_snapshots = (
+        database.collection(ATTEMPT_COLLECTION)
+        .where(filter=FieldFilter("student_uid", "==", student_uid))
+        .stream()
+    )
+    attempts = [
+        (attempt.id, attempt.to_dict() or {})
+        for attempt in attempt_snapshots
+        if (attempt.to_dict() or {}).get("quiz_id") == quiz_id
+    ]
+    if not attempts:
+        raise HTTPException(status_code=404, detail="Quiz results not found.")
+
+    result_attempts = []
+    for attempt_id, attempt in attempts:
+        summary, scored_questions = _score_attempt(
+            quiz,
+            attempt,
+            student_uid,
+            student_uid,
+        )
+        if summary.score is None:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Stored quiz result data is invalid.",
+            )
+        question_results = []
+        for question_id, question_result in enumerate(scored_questions):
+            source_question = _quiz_questions(quiz)[question_id]
+            question_results.append(
+                StudentQuizAttemptQuestionResult(
+                    question_id=question_result.question_id,
+                    question_type=question_result.question_type,
+                    prompt=question_result.prompt,
+                    student_answer=question_result.student_answer,
+                    correctness=question_result.correctness,
+                    earned_points=question_result.earned_points,
+                    possible_points=question_result.possible_points,
+                    feedback=question_result.rubric,
+                    correct_answer=(
+                        question_result.correct_answer
+                        if answer_key_released
+                        else None
+                    ),
+                    explanation=(
+                        source_question.get("explanation")
+                        if answer_key_released
+                        and isinstance(source_question.get("explanation"), str)
+                        else None
+                    ),
+                )
+            )
+        result_attempts.append(
+            StudentQuizAttemptResult(
+                attempt_id=attempt_id,
+                attempt_number=attempt.get("attempt_number", 1),
+                submitted_at=attempt.get("submitted_at"),
+                score=summary.score,
+                questions=question_results,
+            )
+        )
+
+    best_attempt = max(
+        result_attempts,
+        key=lambda item: (
+            item.score.percentage,
+            item.submitted_at
+            or datetime.min.replace(tzinfo=timezone.utc),
+            item.attempt_number,
+        ),
+    )
+    return StudentQuizResultsResponse(
+        quiz_id=quiz_id,
+        title=_quiz_title(quiz),
+        attempts=result_attempts,
+        best_attempt_id=best_attempt.attempt_id,
+        answer_key_released=answer_key_released,
     )
 
 
@@ -459,14 +692,22 @@ def grade_student_quiz_essays(
             )
         saved_grades[str(question_id)] = grade.rubric_scores
 
-    attempt_id = sha256(
-        f"{quiz_id}:{student_uid}".encode("utf-8")
-    ).hexdigest()
-    database.collection(ATTEMPT_COLLECTION).document(attempt_id).update(
+    student_attempts = attempts[student_uid]
+    attempt_id = request.attempt_id
+    if attempt_id is None:
+        attempt_id = get_student_quiz_result(
+            database, quiz_id, student_uid, teacher_uid
+        ).attempt_id
+    attempt_ref = database.collection(ATTEMPT_COLLECTION).document(attempt_id)
+    if not any(existing_id == attempt_id for existing_id, _ in student_attempts):
+        raise HTTPException(status_code=404, detail="Quiz submission not found.")
+    attempt_ref.update(
         {
             "essay_grades": saved_grades,
             "graded_by": teacher_uid,
             "graded_at": SERVER_TIMESTAMP,
         }
     )
-    return get_student_quiz_result(database, quiz_id, student_uid, teacher_uid)
+    return get_student_quiz_result(
+        database, quiz_id, student_uid, teacher_uid, attempt_id=attempt_id
+    )

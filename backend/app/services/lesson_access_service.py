@@ -2,6 +2,7 @@ from typing import Any
 
 from fastapi import HTTPException
 from firebase_admin import auth as firebase_auth
+from google.cloud.firestore_v1 import FieldFilter
 
 
 USER_COLLECTION = "users"
@@ -66,12 +67,14 @@ def has_active_assignment(
 ) -> bool:
     assignments = (
         database.collection(ASSIGNMENT_COLLECTION)
-        .where("class_id", "==", class_id)
-        .where("subject_id", "==", subject_id)
-        .where("status", "==", "active")
+        .where(filter=FieldFilter("class_id", "==", class_id))
+        .where(filter=FieldFilter("subject_id", "==", subject_id))
+        .where(filter=FieldFilter("status", "==", "active"))
     )
     if teacher_uid is not None:
-        assignments = assignments.where("teacher_uid", "==", teacher_uid)
+        assignments = assignments.where(
+            filter=FieldFilter("teacher_uid", "==", teacher_uid)
+        )
     return next(iter(assignments.limit(1).stream()), None) is not None
 
 
@@ -127,9 +130,9 @@ def student_can_read_lesson(
 
     memberships = (
         database.collection(MEMBERSHIP_COLLECTION)
-        .where("class_id", "==", class_id)
-        .where("student_uid", "==", student_uid)
-        .where("status", "==", "active")
+        .where(filter=FieldFilter("class_id", "==", class_id))
+        .where(filter=FieldFilter("student_uid", "==", student_uid))
+        .where(filter=FieldFilter("status", "==", "active"))
         .limit(1)
         .stream()
     )

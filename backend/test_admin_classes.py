@@ -64,16 +64,43 @@ class FakeDocumentReference:
 
 
 class FakeQuery:
-    def __init__(self, collection, field, expected):
+    def __init__(self, collection, filters=()):
         self.collection = collection
-        self.field = field
-        self.expected = expected
+        self.filters = filters
+
+    def where(self, field=None, operator=None, expected=None, *, filter=None):
+        if filter is not None:
+            field = filter.field_path
+            operator = filter.op_string
+            expected = filter.value
+        if operator not in {"==", "<", "<=", ">", ">="}:
+            raise AssertionError(f"Unsupported test query operator: {operator}")
+        return FakeQuery(
+            self.collection,
+            self.filters + ((field, operator, expected),),
+        )
 
     def stream(self):
         return [
             FakeSnapshot(document_id, data)
             for document_id, data in self.collection.documents.items()
-            if data.get(self.field) == self.expected
+            if all(
+                (
+                    data.get(field) == expected
+                    if operator == "=="
+                    else data.get(field) is not None
+                    and (
+                        data.get(field) < expected
+                        if operator == "<"
+                        else data.get(field) <= expected
+                        if operator == "<="
+                        else data.get(field) > expected
+                        if operator == ">"
+                        else data.get(field) >= expected
+                    )
+                )
+                for field, operator, expected in self.filters
+            )
         ]
 
 
@@ -95,10 +122,13 @@ class FakeCollection:
             for document_id, data in self.documents.items()
         ]
 
-    def where(self, field, operator, expected):
-        if operator != "==":
-            raise AssertionError(f"Unsupported test query operator: {operator}")
-        return FakeQuery(self, field, expected)
+    def where(self, field=None, operator=None, expected=None, *, filter=None):
+        return FakeQuery(self).where(
+            field,
+            operator,
+            expected,
+            filter=filter,
+        )
 
 
 class FakeBatch:

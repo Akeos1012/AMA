@@ -1,4 +1,4 @@
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
     AwareDatetime,
@@ -72,6 +72,9 @@ class StudentQuizResponse(BaseModel):
     time_limit_minutes: int | None = Field(default=None, ge=1)
     passing_score_percentage: int = Field(default=70, ge=0, le=100)
     time_remaining_seconds: int | None = Field(default=None, ge=0)
+    attempt_id: NonEmptyText | None = None
+    attempt_number: int = Field(default=1, ge=1)
+    saved_answers: list[dict[str, Any]] = Field(default_factory=list)
     opening_at: AwareDatetime | None = None
     closing_at: AwareDatetime | None = None
     grade_level: str | None = None
@@ -93,6 +96,10 @@ class StudentQuizListResponse(BaseModel):
     grade_level: str | None = None
     section: str | None = None
     status: Literal["scheduled", "open", "closed", "answered"]
+    attempts_used: int = Field(default=0, ge=0)
+    attempts_remaining: int = Field(default=0, ge=0)
+    has_in_progress_attempt: bool = False
+    results_released: bool = False
 
 
 class StudentQuizAnswer(BaseModel):
@@ -106,6 +113,20 @@ class StudentQuizSubmissionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     answers: list[StudentQuizAnswer] = Field(min_length=1)
+    attempt_id: NonEmptyText | None = None
+
+
+class StudentQuizAttemptSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    answers: list[StudentQuizAnswer]
+
+
+class StudentQuizAttemptSaveResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    attempt_id: NonEmptyText
+    saved_at: AwareDatetime
 
 
 class StudentQuizSubmissionResponse(BaseModel):
@@ -113,3 +134,5 @@ class StudentQuizSubmissionResponse(BaseModel):
 
     id: NonEmptyText
     status: Literal["answered"]
+    attempt_id: NonEmptyText | None = None
+    attempt_number: int = Field(default=1, ge=1)

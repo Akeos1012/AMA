@@ -1,3 +1,5 @@
+import copy
+import threading
 import unittest
 from datetime import datetime, timezone
 from io import BytesIO
@@ -6,7 +8,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from google.api_core.exceptions import AlreadyExists
+from google.api_core.exceptions import Aborted, AlreadyExists, NotFound
 from pypdf import PdfWriter
 from pypdf.generic import (
     DecodedStreamObject,
@@ -114,13 +116,19 @@ class FakeDocumentReference:
         self.collection = collection
         self.id = document_id
 
-    def get(self):
+    def get(self, transaction=None):
+        if transaction is not None:
+            result = transaction.get(self)
+            if isinstance(result, FakeSnapshot):
+                return result
+            return next(iter(result), FakeSnapshot(self.id, None))
         return FakeSnapshot(self.id, self.collection.documents.get(self.id))
 
     def set(self, data):
         self.collection.documents[self.id] = self.collection.database.resolve_values(
             data
         )
+        self.collection.database.mark_write(self.collection.name, self.id)
 
     def create(self, data):
         if self.id in self.collection.documents:
@@ -133,9 +141,11 @@ class FakeDocumentReference:
         self.collection.documents[self.id].update(
             self.collection.database.resolve_values(changes)
         )
+        self.collection.database.mark_write(self.collection.name, self.id)
 
     def delete(self):
         self.collection.documents.pop(self.id, None)
+        self.collection.database.mark_write(self.collection.name, self.id)
 
 
 class FakeQuery:
@@ -144,12 +154,16 @@ class FakeQuery:
         self.filters = filters
         self.limit_count = limit_count
 
-    def where(self, field, operator, expected):
-        if operator != "==":
+    def where(self, field=None, operator=None, expected=None, *, filter=None):
+        if filter is not None:
+            field = filter.field_path
+            operator = filter.op_string
+            expected = filter.value
+        if operator not in {"==", "<", "<=", ">", ">="}:
             raise AssertionError(f"Unsupported test query operator: {operator}")
         return FakeQuery(
             self.collection,
-            self.filters + ((field, expected),),
+            self.filters + ((field, operator, expected),),
             self.limit_count,
         )
 
@@ -160,9 +174,105 @@ class FakeQuery:
         results = [
             FakeSnapshot(document_id, data)
             for document_id, data in self.collection.documents.items()
-            if all(data.get(field) == expected for field, expected in self.filters)
+            if all(
+                (
+                    data.get(field) == expected
+                    if operator == "=="
+                    else data.get(field) is not None
+                    and (
+                        data.get(field) < expected
+                        if operator == "<"
+                        else data.get(field) <= expected
+                        if operator == "<="
+                        else data.get(field) > expected
+                        if operator == ">"
+                        else data.get(field) >= expected
+                    )
+                )
+                for field, operator, expected in self.filters
+            )
         ]
         return results[: self.limit_count]
+
+
+class FakeTransaction:
+    def __init__(self, database):
+        self.database = database
+        self._read_only = False
+        self._max_attempts = 5
+        self._attempt_count = 0
+        self._id = None
+        self._clean_up()
+
+    def _clean_up(self):
+        self.read_versions = {}
+        self.query_versions = {}
+        self.writes = []
+
+    def _begin(self, retry_id=None):
+        self._attempt_count += 1
+        self._id = retry_id or f"fake-transaction-{id(self)}-{self._attempt_count}"
+
+    def get(self, reference):
+        if isinstance(reference, FakeQuery):
+            collection_name = reference.collection.name
+            self.query_versions.setdefault(
+                collection_name,
+                self.database.collection_versions.get(collection_name, 0),
+            )
+            return reference.stream()
+
+        key = (reference.collection.name, reference.id)
+        self.read_versions.setdefault(key, self.database.document_versions.get(key, 0))
+        data = reference.collection.documents.get(reference.id)
+        return FakeSnapshot(reference.id, copy.deepcopy(data))
+
+    def create(self, reference, data):
+        self.writes.append(("create", reference, data))
+
+    def update(self, reference, changes):
+        self.writes.append(("update", reference, changes))
+
+    def delete(self, reference):
+        self.writes.append(("delete", reference, None))
+
+    def _commit(self):
+        barrier = self.database.transaction_barrier
+        if barrier is not None and self._attempt_count == 1:
+            barrier.wait(timeout=5)
+
+        with self.database.lock:
+            if any(
+                self.database.document_versions.get(key, 0) != version
+                for key, version in self.read_versions.items()
+            ) or any(
+                self.database.collection_versions.get(name, 0) != version
+                for name, version in self.query_versions.items()
+            ):
+                raise Aborted("A document or query changed during the transaction.")
+
+            for operation, reference, _ in self.writes:
+                exists = reference.id in reference.collection.documents
+                if operation == "create" and exists:
+                    raise AlreadyExists("Document already exists.")
+                if operation in {"update", "delete"} and not exists:
+                    raise NotFound("Document not found.")
+
+            for operation, reference, data in self.writes:
+                if operation == "create":
+                    reference.collection.documents[reference.id] = (
+                        self.database.resolve_values(data)
+                    )
+                elif operation == "update":
+                    reference.collection.documents[reference.id].update(
+                        self.database.resolve_values(data)
+                    )
+                else:
+                    reference.collection.documents.pop(reference.id, None)
+                self.database.mark_write(reference.collection.name, reference.id)
+
+    def _rollback(self):
+        self.writes = []
 
 
 class FakeCollection:
@@ -177,7 +287,11 @@ class FakeCollection:
             self.database.next_id += 1
         return FakeDocumentReference(self, document_id)
 
-    def where(self, field, operator, expected):
+    def where(self, field=None, operator=None, expected=None, *, filter=None):
+        if filter is not None:
+            field = filter.field_path
+            operator = filter.op_string
+            expected = filter.value
         return FakeQuery(self).where(field, operator, expected)
 
     def stream(self):
@@ -188,9 +302,23 @@ class FakeDatabase:
     def __init__(self):
         self.documents = {}
         self.next_id = 1
+        self.document_versions = {}
+        self.collection_versions = {}
+        self.lock = threading.RLock()
+        self.transaction_barrier = None
 
     def collection(self, name):
         return FakeCollection(self, name)
+
+    def transaction(self):
+        return FakeTransaction(self)
+
+    def mark_write(self, collection_name, document_id):
+        key = (collection_name, document_id)
+        self.document_versions[key] = self.document_versions.get(key, 0) + 1
+        self.collection_versions[collection_name] = (
+            self.collection_versions.get(collection_name, 0) + 1
+        )
 
     @staticmethod
     def resolve_values(values):
