@@ -6,6 +6,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import TeacherClassGroup from "./classes/TeacherClassGroup.jsx";
 import "./Classes.css";
 
@@ -113,7 +114,7 @@ export default function TeacherClasses() {
     if (loading) {
       return (
         <div className="empty-state">
-          <p>Loading your assigned classes...</p>
+          <Spinner inline label="Loading your assigned classes..." />
         </div>
       );
     }

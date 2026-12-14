@@ -6,6 +6,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import SubjectFormDialog from "./subjects/SubjectFormDialog.jsx";
 import "./Subjects.css";
 
@@ -665,7 +666,7 @@ export default function Subjects() {
           </div>
           {isLoading ? (
             <div className="empty-state subjects-empty-state">
-              <p>Loading subjects...</p>
+              <Spinner inline label="Loading subjects..." />
             </div>
           ) : filteredSubjects.length === 0 ? (
             <div className="empty-state subjects-empty-state">

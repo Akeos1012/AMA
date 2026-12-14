@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import { authenticatedFetch } from "../../services/api.js";
 import { createRealtimeWebSocketConnection } from "../../services/realtimeWebSocket.js";
 import {
@@ -462,9 +463,7 @@ export default function StudentQuizzes() {
         </div>
 
         {isLoading ? (
-          <p className="student-quizzes-state" role="status">
-            Loading available quizzes...
-          </p>
+          <Spinner inline label="Loading available quizzes..." />
         ) : error ? (
           <div className="student-quizzes-state" role="alert">
             <p>{error}</p>

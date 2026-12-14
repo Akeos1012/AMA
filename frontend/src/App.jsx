@@ -9,6 +9,7 @@ const routes = {
   "/admin/teachers": lazy(() => import("./pages/admin/Teachers.jsx")),
   "/admin/classes": lazy(() => import("./pages/admin/Classes.jsx")),
   "/admin/subjects": lazy(() => import("./pages/admin/Subjects.jsx")),
+  "/admin/settings": lazy(() => import("./pages/admin/Settings.jsx")),
   "/teacher/dashboard": lazy(() => import("./pages/teacher/Dashboard.jsx")),
   "/teacher/classes": lazy(() => import("./pages/teacher/Classes.jsx")),
   "/teacher/lessons": lazy(() => import("./pages/teacher/Lessons.jsx")),
@@ -20,6 +21,7 @@ const routes = {
   "/student/results": lazy(() => import("./pages/student/Section.jsx")),
 };
 
+//import as any sana 
 export default function App() {
   const [pathname, setPathname] = useState(window.location.pathname);
 
@@ -37,7 +39,7 @@ export default function App() {
   const Page = routes[normalizedPath] ?? routes["/"];
 
   return (
-    <Suspense fallback={<p>Loading AMA LMS...</p>}>
+    <Suspense fallback={null}>
       <Page />
     </Suspense>
   );

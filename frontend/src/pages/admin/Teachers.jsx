@@ -12,6 +12,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import "./Teachers.css";
 
 const USERS_ENDPOINT = "/api/admin/users";
@@ -866,7 +867,7 @@ export default function Teachers() {
             )}
           </div>
           {loading ? (
-            <div className="empty-state"><p>Loading teacher details...</p></div>
+            <div className="empty-state"><Spinner inline label="Loading teacher details..." /></div>
           ) : selectedTeacher ? (
             <div className="teacher-details-content">
               {isProfileIncomplete(selectedTeacher.profile_status) && (

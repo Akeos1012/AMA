@@ -2,15 +2,17 @@ from typing import Any, Literal
 
 import secrets
 import time
-import firebase_admin
+from datetime import datetime, timezone
 
-from firebase_admin import auth as firebase_auth, firestore
-from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+from firebase_admin import auth as firebase_auth
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, EmailStr, ValidationError
+from sqlmodel import Session, select
 
 from app.api.auth import require_admin
+from app.db.models import User
+from app.db.session import get_session
 
 router = APIRouter()
 
@@ -55,37 +57,31 @@ password_reset_sent_at: dict[str, float] = {}
 @router.get("/admin/users")
 def list_users(
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> list[dict[str, Any]]:
     users = []
     auth_users = list(firebase_auth.list_users().iterate_all())
-    db = firestore.client()
-    profile_refs = [
-        db.collection("users").document(user.uid) for user in auth_users
-    ]
-    profiles = {
-        snapshot.id: snapshot.to_dict() or {}
-        for snapshot in db.get_all(profile_refs)
-    }
+    profiles = {profile.uid: profile for profile in session.exec(select(User))}
 
     for user in auth_users:
         claims = user.custom_claims or {}
-        profile = profiles.get(user.uid, {})
+        profile = profiles.get(user.uid)
         users.append(
             {
                 "uid": user.uid,
                 "email": user.email,
-                "display_name": user.display_name or profile.get("name"),
+                "display_name": user.display_name or (profile.name if profile else None),
                 "disabled": user.disabled,
                 "email_verified": user.email_verified,
                 "role": claims.get("role"),
-                "profile_status": profile.get("status"),
+                "profile_status": profile.status if profile else None,
                 "created_at": user.user_metadata.creation_timestamp,
                 "student_id": claims.get("student_id"),
                 "employee_id": claims.get("employee_id"),
-                "grade_level": profile.get("grade_level"),
-                "section": profile.get("section"),
-                "sex": profile.get("sex"),
-                "department_subject": profile.get("department_subject"),
+                "grade_level": profile.grade_level if profile else None,
+                "section": profile.section if profile else None,
+                "sex": profile.sex if profile else None,
+                "department_subject": profile.department_subject if profile else None,
             }
         )
 
@@ -141,27 +137,24 @@ def ensure_editable_user(uid: str) -> tuple[Any, dict[str, Any]]:
     return user, claims
 
 
-def active_admin_count() -> int:
-    count = 0
-    for account in firebase_auth.list_users().iterate_all():
-        claims = account.custom_claims or {}
-        if claims.get("role") == "admin" and not account.disabled:
-            count += 1
-    return count
+def active_admin_count(session: Session) -> int:
+    statement = select(User).where(User.role == "admin", User.status == "active")
+    return len(session.exec(statement).all())
 
 
-def check_duplicate_user_id(role: str, value: str, except_uid: str) -> None:
-    for user in firebase_auth.list_users().iterate_all():
+def check_duplicate_user_id(
+    session: Session, role: str, value: str, except_uid: str
+) -> None:
+    field = User.student_id if role == "student" else User.employee_id
+    statement = select(User).where(field == value)
+    for user in session.exec(statement):
         if user.uid == except_uid:
             continue
-        claims = user.custom_claims or {}
-        claim_name = "student_id" if role == "student" else "employee_id"
-        if claims.get(claim_name) == value:
-            label = "Student ID" if role == "student" else "Employee ID"
-            raise HTTPException(
-                status_code=409,
-                detail=f"A user with this {label} already exists.",
-            )
+        label = "Student ID" if role == "student" else "Employee ID"
+        raise HTTPException(
+            status_code=409,
+            detail=f"A user with this {label} already exists.",
+        )
 
 
 @router.patch("/admin/users/{uid}")
@@ -169,6 +162,7 @@ def update_user(
     uid: str,
     data: UpdateUserRequest,
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     user, claims = ensure_editable_user(uid)
     old_role = claims["role"]
@@ -185,14 +179,13 @@ def update_user(
             status_code=403,
             detail="You can't deactivate your own account.",
         )
-    if old_role == "admin" and role != "admin" and active_admin_count() <= 1:
+    if old_role == "admin" and role != "admin" and active_admin_count(session) <= 1:
         raise HTTPException(
             status_code=409,
             detail="At least one active admin is required.",
         )
 
     profile_updates: dict[str, Any] = {
-        "uid": uid,
         "name": data.name.strip(),
         "email": str(data.email),
         "role": role,
@@ -213,7 +206,7 @@ def update_user(
                 status_code=422,
                 detail="Student requires student ID, grade level, section, and sex.",
             )
-        check_duplicate_user_id(role, data.student_id, uid)
+        check_duplicate_user_id(session, role, data.student_id, uid)
         claims["student_id"] = data.student_id
         profile_updates.update(
             {
@@ -229,7 +222,7 @@ def update_user(
                 status_code=422,
                 detail="Teacher requires employee ID and department/subject.",
             )
-        check_duplicate_user_id(role, data.employee_id, uid)
+        check_duplicate_user_id(session, role, data.employee_id, uid)
         claims["employee_id"] = data.employee_id
         profile_updates.update(
             {
@@ -252,10 +245,16 @@ def update_user(
 
     claims["role"] = role
     firebase_auth.set_custom_user_claims(uid, claims)
-    firestore.client().collection("users").document(uid).set(
-        profile_updates,
-        merge=True,
-    )
+
+    profile = session.get(User, uid)
+    if profile is None:
+        profile = User(uid=uid, role=role, created_at=datetime.now(timezone.utc))
+    for field, value in profile_updates.items():
+        setattr(profile, field, value)
+    profile.updated_at = datetime.now(timezone.utc)
+    session.add(profile)
+    session.commit()
+
     return {"message": "User updated successfully", "uid": updated_user.uid}
 
 
@@ -264,6 +263,7 @@ def update_user_status(
     uid: str,
     data: UserStatusRequest,
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     user, claims = ensure_editable_user(uid)
     if uid == decoded_token["uid"] and data.disabled:
@@ -274,7 +274,7 @@ def update_user_status(
     if (
         claims.get("role") == "admin"
         and data.disabled
-        and active_admin_count() <= 1
+        and active_admin_count(session) <= 1
     ):
         raise HTTPException(
             status_code=409,
@@ -285,10 +285,13 @@ def update_user_status(
     except firebase_auth.UserNotFoundError:
         raise HTTPException(status_code=404, detail="User account not found.") from None
 
-    firestore.client().collection("users").document(uid).set(
-        {"status": "disabled" if data.disabled else "active"},
-        merge=True,
-    )
+    profile = session.get(User, uid)
+    if profile is not None:
+        profile.status = "disabled" if data.disabled else "active"
+        profile.updated_at = datetime.now(timezone.utc)
+        session.add(profile)
+        session.commit()
+
     return {
         "message": "User status updated successfully",
         "uid": user.uid,
@@ -296,31 +299,33 @@ def update_user_status(
     }
 
 
-def check_duplicate_id(data: CreateUserRequest) -> None:
-    for user in firebase_auth.list_users().iterate_all():
-        if data.role == "student":
-            existing_id = (user.custom_claims or {}).get("student_id")
+def check_duplicate_id(session: Session, data: CreateUserRequest) -> None:
+    if data.role == "student" and data.student_id:
+        existing = session.exec(
+            select(User).where(User.student_id == data.student_id)
+        ).first()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="A student with this Student ID already exists.",
+            )
 
-            if existing_id and existing_id == data.student_id:
-                raise HTTPException(
-                    status_code=409,
-                    detail="A student with this Student ID already exists.",
-                )
-
-        if data.role == "teacher":
-            existing_id = (user.custom_claims or {}).get("employee_id")
-
-            if existing_id and existing_id == data.employee_id:
-                raise HTTPException(
-                    status_code=409,
-                    detail="A teacher with this Employee ID already exists.",
-                )
+    if data.role == "teacher" and data.employee_id:
+        existing = session.exec(
+            select(User).where(User.employee_id == data.employee_id)
+        ).first()
+        if existing is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="A teacher with this Employee ID already exists.",
+            )
 
 
 @router.post("/admin/users")
 def create_user(
     data: CreateUserRequest,
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
 
     name = data.name.strip()
@@ -330,7 +335,7 @@ def create_user(
             detail="Full name must be between 2 and 100 characters.",
         )
 
-    check_duplicate_id(data)
+    check_duplicate_id(session, data)
 
     if data.role == "student":
         if (
@@ -384,36 +389,27 @@ def create_user(
         claims,
     )
 
-    db = firestore.client()
-
-    profile = {
-        "uid": user.uid,
-        "name": data.name,
-        "email": data.email,
-        "role": data.role,
-        "status": "active",
-        "created_at": SERVER_TIMESTAMP,
-    }
+    profile = User(
+        uid=user.uid,
+        name=data.name,
+        email=data.email,
+        role=data.role,
+        status="active",
+        created_at=datetime.now(timezone.utc),
+    )
 
     if data.role == "student":
-        profile.update(
-            {
-                "grade_level": data.grade_level,
-                "section": data.section,
-                "sex": data.sex,
-                "student_id": data.student_id,
-            }
-        )
+        profile.grade_level = data.grade_level
+        profile.section = data.section
+        profile.sex = data.sex
+        profile.student_id = data.student_id
 
     if data.role == "teacher":
-        profile.update(
-            {
-                "employee_id": data.employee_id,
-                "department_subject": data.department_subject,
-            }
-        )
+        profile.employee_id = data.employee_id
+        profile.department_subject = data.department_subject
 
-    db.collection("users").document(user.uid).set(profile)
+    session.add(profile)
+    session.commit()
 
     return {
         "message": "User created successfully",

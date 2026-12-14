@@ -1,10 +1,10 @@
 from datetime import datetime, timezone
-from hashlib import sha256
 from typing import Any
 
 from fastapi import HTTPException, status
-from google.cloud.firestore_v1 import FieldFilter, SERVER_TIMESTAMP
+from sqlmodel import Session, select
 
+from app.db.models import ClassMembership, Quiz, QuizAttempt, User
 from app.models.quiz_results import (
     QuizEssayGradeRequest,
     QuizAttemptOption,
@@ -27,19 +27,13 @@ from app.services.student_quiz_service import _student_can_access_quiz
 from app.validation.lesson_validation import validate_document_id
 
 
-QUIZ_COLLECTION = "quizzes"
-ATTEMPT_COLLECTION = "quiz_attempts"
-MEMBERSHIP_COLLECTION = "class_memberships"
-USER_COLLECTION = "users"
-
-
-def _teacher_quiz(database: Any, quiz_id: str, teacher_uid: str) -> dict[str, Any]:
+def _teacher_quiz(session: Session, quiz_id: str, teacher_uid: str) -> dict[str, Any]:
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    snapshot = database.collection(QUIZ_COLLECTION).document(quiz_id).get()
-    if not snapshot.exists:
+    record = session.get(Quiz, quiz_id)
+    if record is None:
         raise HTTPException(status_code=404, detail="Quiz not found.")
 
-    quiz = snapshot.to_dict() or {}
+    quiz = record.model_dump()
     if quiz.get("status") not in {"published", "draft"} or quiz.get("teacher_id") != teacher_uid:
         raise HTTPException(status_code=404, detail="Quiz not found.")
 
@@ -48,9 +42,9 @@ def _teacher_quiz(database: Any, quiz_id: str, teacher_uid: str) -> dict[str, An
     if not isinstance(class_id, str) or not isinstance(subject_id, str):
         raise HTTPException(status_code=404, detail="Quiz not found.")
 
-    class_data = require_active_class(database, class_id)
+    class_data = require_active_class(session, class_id)
     if class_data is None or not teacher_can_manage_lesson(
-        database, teacher_uid, class_id, subject_id
+        session, teacher_uid, class_id, subject_id
     ):
         raise HTTPException(
             status_code=403,
@@ -68,34 +62,31 @@ def _teacher_quiz(database: Any, quiz_id: str, teacher_uid: str) -> dict[str, An
     return quiz
 
 
-def _active_roster(database: Any, class_id: str) -> list[tuple[str, str]]:
-    memberships = (
-        database.collection(MEMBERSHIP_COLLECTION)
-        .where(filter=FieldFilter("class_id", "==", class_id))
-        .stream()
-    )
-    student_uids: set[str] = set()
-    for membership in memberships:
-        data = membership.to_dict() or {}
-        student_uid = data.get("student_uid")
-        if (
-            data.get("status") == "active"
-            and isinstance(student_uid, str)
-            and student_uid
-        ):
-            student_uids.add(student_uid)
+def _active_roster(session: Session, class_id: str) -> list[tuple[str, str]]:
+    memberships = session.exec(
+        select(ClassMembership)
+        .where(ClassMembership.class_id == class_id)
+        .where(ClassMembership.status == "active")
+    ).all()
+    student_uids = {membership.student_uid for membership in memberships}
 
     roster = []
-    for student_uid in student_uids:
-        profile_snapshot = database.collection(USER_COLLECTION).document(student_uid).get()
-        profile = profile_snapshot.to_dict() or {}
-        name = profile.get("name") or profile.get("display_name")
-        roster.append(
-            (
-                student_uid,
-                name if isinstance(name, str) and name else student_uid,
+    if student_uids:
+        profiles = {
+            profile.uid: profile
+            for profile in session.exec(
+                select(User).where(User.uid.in_(student_uids))
+            ).all()
+        }
+        for student_uid in student_uids:
+            profile = profiles.get(student_uid)
+            name = (profile.name or profile.display_name) if profile else None
+            roster.append(
+                (
+                    student_uid,
+                    name if isinstance(name, str) and name else student_uid,
+                )
             )
-        )
     return sorted(roster, key=lambda item: (item[1].casefold(), item[0]))
 
 
@@ -116,24 +107,23 @@ def _quiz_questions(quiz: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _attempts_by_student(
-    database: Any,
+    session: Session,
     quiz_id: str,
 ) -> dict[str, list[tuple[str, dict[str, Any]]]]:
-    attempts = (
-        database.collection(ATTEMPT_COLLECTION)
-        .where(filter=FieldFilter("quiz_id", "==", quiz_id))
-        .stream()
-    )
+    records = session.exec(
+        select(QuizAttempt).where(QuizAttempt.quiz_id == quiz_id)
+    ).all()
     results: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-    for attempt in attempts:
-        data = attempt.to_dict() or {}
+    for record in records:
+        data = record.model_dump()
+        data["attempt_id"] = record.id
         student_uid = data.get("student_uid")
         if not isinstance(student_uid, str) or not student_uid:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Stored quiz result data is invalid.",
             )
-        results.setdefault(student_uid, []).append((attempt.id, data))
+        results.setdefault(student_uid, []).append((record.id, data))
     return results
 
 
@@ -172,7 +162,7 @@ def _score_attempt(
             detail="Stored quiz result data is invalid.",
         )
 
-    saved_essay_grades = attempt.get("essay_grades", {})
+    saved_essay_grades = attempt.get("essay_grades") or {}
     if not isinstance(saved_essay_grades, dict):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -359,15 +349,15 @@ def _score_attempt(
 
 
 def _roster_and_attempts(
-    database: Any,
+    session: Session,
     quiz_id: str,
     quiz: dict[str, Any],
 ) -> tuple[
     list[tuple[str, str]],
     dict[str, list[tuple[str, dict[str, Any]]]],
 ]:
-    roster = _active_roster(database, quiz["target_class_id"])
-    attempts = _attempts_by_student(database, quiz_id)
+    roster = _active_roster(session, quiz["target_class_id"])
+    attempts = _attempts_by_student(session, quiz_id)
     active_uids = {student_uid for student_uid, _ in roster}
     return roster, {
         student_uid: attempt
@@ -377,13 +367,13 @@ def _roster_and_attempts(
 
 
 def list_quiz_results(
-    database: Any,
+    session: Session,
     quiz_id: str,
     teacher_uid: str,
 ) -> QuizResultsResponse:
-    quiz = _teacher_quiz(database, quiz_id, teacher_uid)
+    quiz = _teacher_quiz(session, quiz_id, teacher_uid)
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    roster, attempts = _roster_and_attempts(database, quiz_id, quiz)
+    roster, attempts = _roster_and_attempts(session, quiz_id, quiz)
     students: list[QuizStudentResultSummary] = []
     for student_uid, name in roster:
         student_attempts = sorted(
@@ -459,15 +449,15 @@ def list_quiz_results(
 
 
 def get_student_quiz_result(
-    database: Any,
+    session: Session,
     quiz_id: str,
     student_uid: str,
     teacher_uid: str,
     attempt_id: str | None = None,
 ) -> QuizStudentResultDetail:
-    quiz = _teacher_quiz(database, quiz_id, teacher_uid)
+    quiz = _teacher_quiz(session, quiz_id, teacher_uid)
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    roster, attempts = _roster_and_attempts(database, quiz_id, quiz)
+    roster, attempts = _roster_and_attempts(session, quiz_id, quiz)
     name_by_uid = dict(roster)
     student_attempts = attempts.get(student_uid, [])
     if not student_attempts or student_uid not in name_by_uid:
@@ -528,35 +518,34 @@ def get_student_quiz_result(
 
 
 def update_quiz_result_visibility(
-    database: Any,
+    session: Session,
     quiz_id: str,
     teacher_uid: str,
     request: QuizResultVisibilityUpdateRequest,
 ) -> QuizResultVisibilityUpdateRequest:
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    _teacher_quiz(database, quiz_id, teacher_uid)
-    database.collection(QUIZ_COLLECTION).document(quiz_id).update(
-        {
-            "results_released": request.results_released,
-            "answer_key_released": request.answer_key_released,
-            "updated_at": SERVER_TIMESTAMP,
-        }
-    )
+    _teacher_quiz(session, quiz_id, teacher_uid)
+    record = session.get(Quiz, quiz_id)
+    record.results_released = request.results_released
+    record.answer_key_released = request.answer_key_released
+    record.updated_at = datetime.now(timezone.utc)
+    session.add(record)
+    session.commit()
     return request
 
 
 def get_student_quiz_results(
-    database: Any,
+    session: Session,
     quiz_id: str,
     student_uid: str,
 ) -> StudentQuizResultsResponse:
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    snapshot = database.collection(QUIZ_COLLECTION).document(quiz_id).get()
-    if not snapshot.exists:
+    record = session.get(Quiz, quiz_id)
+    if record is None:
         raise HTTPException(status_code=404, detail="Quiz not found.")
-    quiz = snapshot.to_dict() or {}
+    quiz = record.model_dump()
     if not _student_can_access_quiz(
-        database,
+        session,
         student_uid,
         quiz,
         require_published=False,
@@ -569,16 +558,16 @@ def get_student_quiz_results(
         )
 
     answer_key_released = quiz.get("answer_key_released") is True
-    attempt_snapshots = (
-        database.collection(ATTEMPT_COLLECTION)
-        .where(filter=FieldFilter("student_uid", "==", student_uid))
-        .stream()
-    )
-    attempts = [
-        (attempt.id, attempt.to_dict() or {})
-        for attempt in attempt_snapshots
-        if (attempt.to_dict() or {}).get("quiz_id") == quiz_id
-    ]
+    records = session.exec(
+        select(QuizAttempt)
+        .where(QuizAttempt.student_uid == student_uid)
+        .where(QuizAttempt.quiz_id == quiz_id)
+    ).all()
+    attempts = []
+    for r in records:
+        data = r.model_dump()
+        data["attempt_id"] = r.id
+        attempts.append((r.id, data))
     if not attempts:
         raise HTTPException(status_code=404, detail="Quiz results not found.")
 
@@ -650,15 +639,15 @@ def get_student_quiz_results(
 
 
 def grade_student_quiz_essays(
-    database: Any,
+    session: Session,
     quiz_id: str,
     student_uid: str,
     teacher_uid: str,
     request: QuizEssayGradeRequest,
 ) -> QuizStudentResultDetail:
-    quiz = _teacher_quiz(database, quiz_id, teacher_uid)
+    quiz = _teacher_quiz(session, quiz_id, teacher_uid)
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    roster, attempts = _roster_and_attempts(database, quiz_id, quiz)
+    roster, attempts = _roster_and_attempts(session, quiz_id, quiz)
     if student_uid not in dict(roster) or student_uid not in attempts:
         raise HTTPException(status_code=404, detail="Quiz submission not found.")
 
@@ -696,18 +685,20 @@ def grade_student_quiz_essays(
     attempt_id = request.attempt_id
     if attempt_id is None:
         attempt_id = get_student_quiz_result(
-            database, quiz_id, student_uid, teacher_uid
+            session, quiz_id, student_uid, teacher_uid
         ).attempt_id
-    attempt_ref = database.collection(ATTEMPT_COLLECTION).document(attempt_id)
     if not any(existing_id == attempt_id for existing_id, _ in student_attempts):
         raise HTTPException(status_code=404, detail="Quiz submission not found.")
-    attempt_ref.update(
-        {
-            "essay_grades": saved_grades,
-            "graded_by": teacher_uid,
-            "graded_at": SERVER_TIMESTAMP,
-        }
-    )
+
+    attempt_record = session.get(QuizAttempt, attempt_id)
+    if attempt_record is None:
+        raise HTTPException(status_code=404, detail="Quiz submission not found.")
+    attempt_record.essay_grades = saved_grades
+    attempt_record.graded_by = teacher_uid
+    attempt_record.graded_at = datetime.now(timezone.utc)
+    session.add(attempt_record)
+    session.commit()
+
     return get_student_quiz_result(
-        database, quiz_id, student_uid, teacher_uid, attempt_id=attempt_id
+        session, quiz_id, student_uid, teacher_uid, attempt_id=attempt_id
     )

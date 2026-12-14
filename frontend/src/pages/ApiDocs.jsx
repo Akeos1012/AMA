@@ -4,6 +4,7 @@ import "swagger-ui-react/swagger-ui.css";
 
 import { API_BASE_URL } from "../services/api.js";
 import { auth } from "../services/firebase.js";
+import Spinner from "../components/Spinner.jsx";
 
 const API_BASE = API_BASE_URL;
 const API_ORIGIN = new URL(API_BASE).origin;
@@ -72,7 +73,7 @@ export default function ApiDocs() {
   }, []);
 
   if (error) return <p role="alert">{error}</p>;
-  if (!spec) return <p>Loading API documentation...</p>;
+  if (!spec) return <Spinner label="Loading API documentation..." />;
 
   return (
     <main>

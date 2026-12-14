@@ -1,21 +1,25 @@
-import hashlib
-import importlib
-import json
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from firebase_admin import auth as firebase_auth, firestore
-from google.api_core.exceptions import AlreadyExists, NotFound
-from google.cloud.firestore_v1 import FieldFilter, SERVER_TIMESTAMP
+from firebase_admin import auth as firebase_auth
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
+
+import importlib
 
 from app.api.auth import require_admin, verify_firebase_token
-from app.services.class_constraints import (
-    ADVISER_KEY_COLLECTION,
-    CLASS_KEY_COLLECTION,
-    adviser_key_id,
-    class_key_id,
+from app.db.models import (
+    Class,
+    ClassAdviserConstraint,
+    ClassMembership,
+    ClassTeacherAssignment,
+    Subject,
+    User,
 )
-from app.services.school_year import current_school_year
+from app.db.session import get_session
 
 _class_models = importlib.import_module("app.models.class")
 ClassCreateRequest = _class_models.ClassCreateRequest
@@ -32,41 +36,30 @@ TeacherSubjectAssignmentResponse = _class_models.TeacherSubjectAssignmentRespons
 router = APIRouter(dependencies=[Depends(require_admin)])
 teacher_router = APIRouter()
 
-CLASS_COLLECTION = "classes"
-USER_COLLECTION = "users"
-SUBJECT_COLLECTION = "subjects"
-ASSIGNMENT_COLLECTION = "class_teacher_assignments"
-MEMBERSHIP_COLLECTION = "class_memberships"
-
-
-def get_database():
-    return firestore.client()
-
 
 def validate_document_id(value: str, label: str) -> str:
-    if (
-        not value
-        or len(value.encode("utf-8")) > 1500
-        or "/" in value
-        or value in {".", ".."}
-        or (value.startswith("__") and value.endswith("__"))
-    ):
+    if not value or len(value.encode("utf-8")) > 1500 or "/" in value or value in {".", ".."}:
         raise HTTPException(status_code=422, detail=f"Invalid {label}.")
     return value
 
 
-def document_data(snapshot: Any, label: str) -> dict[str, Any]:
-    if not snapshot.exists:
-        raise HTTPException(status_code=404, detail=f"{label} not found.")
-    return snapshot.to_dict() or {}
-
-
-def class_response(document_id: str, data: dict[str, Any]) -> ClassResponse:
+def class_response(record: Class) -> ClassResponse:
     try:
-        response_data = dict(data)
-        response_data.setdefault("school_year", current_school_year())
-        response_data.setdefault("capacity", None)
-        return ClassResponse.model_validate(response_data | {"id": document_id})
+        return ClassResponse.model_validate(
+            {
+                "id": record.id,
+                "name": record.name,
+                "grade_level": record.grade_level,
+                "section": record.section,
+                "school_year": record.school_year,
+                "capacity": record.capacity,
+                "status": record.status,
+                "lead_teacher_uid": record.lead_teacher_uid,
+                "schedule": record.schedule,
+                "created_at": record.created_at,
+                "updated_at": record.updated_at or record.created_at,
+            }
+        )
     except (TypeError, ValueError):
         raise HTTPException(
             status_code=500,
@@ -74,163 +67,37 @@ def class_response(document_id: str, data: dict[str, Any]) -> ClassResponse:
         ) from None
 
 
-def class_constraint_refs(database, class_data: dict[str, Any]):
-    school_year = class_data.get("school_year") or current_school_year()
-    refs = [
-        database.collection(CLASS_KEY_COLLECTION).document(
-            class_key_id(
-                class_data["grade_level"],
-                class_data["section"],
-                school_year,
-            )
-        )
-    ]
-    teacher_uid = class_data.get("lead_teacher_uid")
-    if class_data.get("status") == "active" and teacher_uid:
-        refs.append(
-            database.collection(ADVISER_KEY_COLLECTION).document(
-                adviser_key_id(school_year, teacher_uid)
-            )
-        )
-    return refs
-
-
-def validate_class_constraints(
-    database,
-    transaction,
-    class_data: dict[str, Any],
-    current_class_id: str | None = None,
-) -> None:
-    school_year = class_data.get("school_year") or current_school_year()
-    class_snapshots = transaction.get(database.collection(CLASS_COLLECTION))
-    for snapshot in class_snapshots:
-        if snapshot.id == current_class_id:
-            continue
-        existing = snapshot.to_dict() or {}
-        existing_year = existing.get("school_year") or current_school_year()
-        if (
-            existing.get("grade_level") == class_data.get("grade_level")
-            and str(existing.get("section", "")).strip().casefold()
-            == str(class_data.get("section", "")).strip().casefold()
-            and existing_year == school_year
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"A section named '{class_data['section']}' already exists "
-                    f"in {class_data['grade_level']} for {school_year}."
-                ),
-            )
-        if (
-            class_data.get("status") == "active"
-            and class_data.get("lead_teacher_uid")
-            and existing.get("status") == "active"
-            and existing.get("lead_teacher_uid") == class_data["lead_teacher_uid"]
-            and existing_year == school_year
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"This teacher is already an adviser of "
-                    f"{existing.get('grade_level', 'another grade')} - "
-                    f"{existing.get('section', 'another section')} for {school_year}."
-                ),
-            )
-
-    marker_refs = class_constraint_refs(database, class_data)
-    marker_snapshots = [
-        (reference, reference.get(transaction=transaction))
-        for reference in marker_refs
-    ]
-    for _, snapshot in marker_snapshots:
-        marker = snapshot.to_dict() or {} if snapshot.exists else {}
-        if marker.get("class_id") and marker.get("class_id") != current_class_id:
-            raise HTTPException(
-                status_code=409,
-                detail="A conflicting class or adviser assignment already exists.",
-            )
-
-    old_refs = []
-    if current_class_id:
-        current_snapshot = database.collection(CLASS_COLLECTION).document(
-            current_class_id
-        ).get(transaction=transaction)
-        if current_snapshot.exists:
-            old_refs = class_constraint_refs(
-                database,
-                current_snapshot.to_dict() or {},
-            )
-    new_ref_ids = {reference.id for reference in marker_refs}
-    old_marker_snapshots = [
-        (reference, reference.get(transaction=transaction))
-        for reference in old_refs
-    ]
-
-    for reference, snapshot in marker_snapshots:
-        marker = snapshot.to_dict() or {} if snapshot.exists else {}
-        if not snapshot.exists:
-            transaction.create(reference, {"class_id": current_class_id})
-        elif marker.get("class_id") == current_class_id and not current_class_id:
-            raise HTTPException(
-                status_code=409,
-                detail="A conflicting class or adviser assignment already exists.",
-            )
-
-    for reference, snapshot in old_marker_snapshots:
-        marker = snapshot.to_dict() or {} if snapshot.exists else {}
-        if (
-            reference.id not in new_ref_ids
-            and snapshot.exists
-            and marker.get("class_id") == current_class_id
-        ):
-            transaction.delete(reference)
-
-
-def active_membership_count(database, class_id: str, transaction=None) -> int:
-    query = database.collection(MEMBERSHIP_COLLECTION).where(
-        filter=FieldFilter("class_id", "==", class_id)
-    )
-    snapshots = transaction.get(query) if transaction else query.stream()
-    return len(
+def assignment_response(record: ClassTeacherAssignment) -> TeacherSubjectAssignmentResponse:
+    return TeacherSubjectAssignmentResponse.model_validate(
         {
-            membership.get("student_uid")
-            for snapshot in snapshots
-            if (membership := (snapshot.to_dict() or {})).get("status") == "active"
-            and isinstance(membership.get("student_uid"), str)
+            "id": record.id,
+            "class_id": record.class_id,
+            "subject_id": record.subject_id,
+            "teacher_uid": record.teacher_uid,
+            "status": record.status,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at or record.created_at,
         }
     )
 
 
-def assignment_response(
-    document_id: str,
-    data: dict[str, Any],
-) -> TeacherSubjectAssignmentResponse:
-    try:
-        return TeacherSubjectAssignmentResponse.model_validate(data | {"id": document_id})
-    except (TypeError, ValueError):
-        raise HTTPException(
-            status_code=500,
-            detail="Stored teacher assignment data is invalid.",
-        ) from None
+def membership_response(record: ClassMembership) -> StudentMembershipResponse:
+    return StudentMembershipResponse.model_validate(
+        {
+            "id": record.id,
+            "class_id": record.class_id,
+            "student_uid": record.student_uid,
+            "status": record.status,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at or record.created_at,
+        }
+    )
 
 
-def membership_response(
-    document_id: str,
-    data: dict[str, Any],
-) -> StudentMembershipResponse:
-    try:
-        return StudentMembershipResponse.model_validate(data | {"id": document_id})
-    except (TypeError, ValueError):
-        raise HTTPException(
-            status_code=500,
-            detail="Stored student membership data is invalid.",
-        ) from None
-
-
-def validate_account(database, uid: str, expected_role: str) -> dict[str, Any]:
+def validate_account(session: Session, uid: str, expected_role: str) -> User:
     validate_document_id(uid, "account ID")
-    profile_snapshot = database.collection(USER_COLLECTION).document(uid).get()
-    if not profile_snapshot.exists:
+    profile = session.get(User, uid)
+    if profile is None:
         raise HTTPException(
             status_code=422,
             detail=(
@@ -239,8 +106,6 @@ def validate_account(database, uid: str, expected_role: str) -> dict[str, Any]:
                 else "The user profile is incomplete."
             ),
         )
-    profile = profile_snapshot.to_dict() or {}
-
     try:
         account = firebase_auth.get_user(uid)
     except firebase_auth.UserNotFoundError:
@@ -249,8 +114,8 @@ def validate_account(database, uid: str, expected_role: str) -> dict[str, Any]:
     claims = account.custom_claims or {}
     if (
         account.disabled
-        or profile.get("status") != "active"
-        or profile.get("role") != expected_role
+        or profile.status != "active"
+        or profile.role != expected_role
         or claims.get("role") != expected_role
     ):
         raise HTTPException(
@@ -261,25 +126,24 @@ def validate_account(database, uid: str, expected_role: str) -> dict[str, Any]:
 
 
 def validate_student_membership_eligibility(
-    database,
-    uid: str,
-    grade_level: str,
-) -> dict[str, Any]:
+    session: Session, uid: str, grade_level: str
+) -> User:
     validate_document_id(uid, "account ID")
     try:
         account = firebase_auth.get_user(uid)
     except firebase_auth.UserNotFoundError:
         raise HTTPException(status_code=404, detail="User account not found.") from None
 
-    profile_snapshot = database.collection(USER_COLLECTION).document(uid).get()
-    profile = document_data(profile_snapshot, "User account")
+    profile = session.get(User, uid)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="User account not found.")
     claims = account.custom_claims or {}
     if (
         account.disabled
         or claims.get("role") != "student"
-        or profile.get("role") != "student"
-        or profile.get("status") != "active"
-        or profile.get("grade_level") != grade_level
+        or profile.role != "student"
+        or profile.status != "active"
+        or profile.grade_level != grade_level
     ):
         raise HTTPException(
             status_code=403,
@@ -288,31 +152,56 @@ def validate_student_membership_eligibility(
     return profile
 
 
-def require_active_class(database, class_id: str) -> dict[str, Any]:
+def require_active_class(session: Session, class_id: str) -> Class:
     validate_document_id(class_id, "class ID")
-    snapshot = database.collection(CLASS_COLLECTION).document(class_id).get()
-    class_data = document_data(snapshot, "Class")
-    if class_data.get("status") != "active":
+    record = session.get(Class, class_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Class not found.")
+    if record.status != "active":
         raise HTTPException(
             status_code=409,
             detail="The class is inactive and cannot accept new assignments or members.",
         )
-    return class_data
+    return record
 
 
-def relationship_document_id(prefix: str, *parts: str) -> str:
-    encoded = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
+def require_active_class_data(record: Class) -> None:
+    if record.status != "active":
+        raise HTTPException(
+            status_code=409,
+            detail="The class is inactive and cannot accept new assignments or members.",
+        )
+
+
+def validate_teacher_subject(subject: Subject, teacher_uid: str) -> None:
+    if subject.status != "active":
+        raise HTTPException(status_code=422, detail="An active subject is required.")
+    if teacher_uid not in (subject.teacher_ids or []):
+        raise HTTPException(
+            status_code=422,
+            detail="The teacher is not assigned to this subject.",
+        )
+
+
+def validate_subject_class(subject: Subject, grade_level: str) -> None:
+    if grade_level not in (subject.grade_levels or []):
+        raise HTTPException(
+            status_code=422,
+            detail="The subject is not available for this class's grade level.",
+        )
+
+
+def active_membership_count(session: Session, class_id: str) -> int:
+    statement = (
+        select(func.count(func.distinct(ClassMembership.student_uid)))
+        .where(ClassMembership.class_id == class_id)
+        .where(ClassMembership.status == "active")
     )
-    return f"{prefix}_{hashlib.sha256(encoded).hexdigest()}"
-
-
-def validate_path_class_id(class_id: str) -> None:
-    validate_document_id(class_id, "class ID")
+    return session.exec(statement).one()
 
 
 def validate_class_schedule(
-    database,
+    session: Session,
     status_value: str,
     grade_level: str,
     schedule: list[dict[str, Any]],
@@ -351,30 +240,22 @@ def validate_class_schedule(
             )
         day_entries.append(entry)
 
-        subject_snapshot = (
-            database.collection(SUBJECT_COLLECTION)
-            .document(entry["subject_id"])
-            .get()
-        )
-        subject = document_data(subject_snapshot, "Subject")
-        validate_account(database, entry["teacher_uid"], "teacher")
+        subject = session.get(Subject, entry["subject_id"])
+        if subject is None:
+            raise HTTPException(status_code=404, detail="Subject not found.")
+        validate_account(session, entry["teacher_uid"], "teacher")
         validate_teacher_subject(subject, entry["teacher_uid"])
         validate_subject_class(subject, grade_level)
 
 
-def validate_subject_class(subject: dict[str, Any], grade_level: str) -> None:
-    grade_levels = subject.get("grade_levels", [])
-    if not isinstance(grade_levels, (list, tuple)) or grade_level not in grade_levels:
-        raise HTTPException(
-            status_code=422,
-            detail="The subject is not available for this class's grade level.",
-        )
-
-
+# ---------------------------------------------------------------------------
+# Teacher-facing "My Classes"
+# ---------------------------------------------------------------------------
 @teacher_router.get("/teacher/classes")
 def list_teacher_classes(
     decoded_token: dict[str, Any] = Depends(verify_firebase_token),
     include_students: bool = True,
+    session: Session = Depends(get_session),
 ) -> list[dict[str, Any]]:
     teacher_uid = decoded_token.get("uid")
     if decoded_token.get("role") != "teacher":
@@ -383,125 +264,141 @@ def list_teacher_classes(
         raise HTTPException(status_code=401, detail="Invalid Firebase ID token.")
 
     validate_document_id(teacher_uid, "teacher ID")
-    database = get_database()
-    validate_account(database, teacher_uid, "teacher")
+    validate_account(session, teacher_uid, "teacher")
 
-    class_ids: set[str] = set()
-    for document in database.collection(CLASS_COLLECTION).stream():
-        class_data = document.to_dict() or {}
-        if class_data.get("status") == "active" and class_data.get("lead_teacher_uid") == teacher_uid:
-            class_ids.add(document.id)
+    advised_class_ids = set(
+        session.exec(
+            select(Class.id)
+            .where(Class.lead_teacher_uid == teacher_uid)
+            .where(Class.status == "active")
+        ).all()
+    )
+    assigned_class_ids = set(
+        session.exec(
+            select(ClassTeacherAssignment.class_id)
+            .where(ClassTeacherAssignment.teacher_uid == teacher_uid)
+            .where(ClassTeacherAssignment.status == "active")
+        ).all()
+    )
+    class_ids = sorted(advised_class_ids | assigned_class_ids)
+    if not class_ids:
+        return []
 
-    for document in database.collection(ASSIGNMENT_COLLECTION).where(
-        filter=FieldFilter("teacher_uid", "==", teacher_uid)
-    ).stream():
-        assignment_data = document.to_dict() or {}
-        if assignment_data.get("status") == "active":
-            class_id = assignment_data.get("class_id")
-            if isinstance(class_id, str):
-                class_ids.add(class_id)
+    active_classes = session.exec(
+        select(Class).where(Class.id.in_(class_ids)).where(Class.status == "active")
+    ).all()
+    class_by_id = {record.id: record for record in active_classes}
+    active_class_ids = list(class_by_id.keys())
+
+    assignments_by_class: dict[str, list[ClassTeacherAssignment]] = {}
+    all_subject_ids: set[str] = set()
+    if active_class_ids:
+        all_assignments = session.exec(
+            select(ClassTeacherAssignment).where(
+                ClassTeacherAssignment.class_id.in_(active_class_ids)
+            )
+        ).all()
+        for assignment in all_assignments:
+            assignments_by_class.setdefault(assignment.class_id, []).append(assignment)
+            if assignment.status == "active" and assignment.teacher_uid == teacher_uid:
+                all_subject_ids.add(assignment.subject_id)
+
+    subject_by_id: dict[str, Subject] = {}
+    if all_subject_ids:
+        subjects = session.exec(
+            select(Subject).where(Subject.id.in_(all_subject_ids))
+        ).all()
+        subject_by_id = {subject.id: subject for subject in subjects}
+
+    memberships_by_class: dict[str, list[ClassMembership]] = {}
+    all_student_uids: set[str] = set()
+    if active_class_ids:
+        all_memberships = session.exec(
+            select(ClassMembership).where(
+                ClassMembership.class_id.in_(active_class_ids)
+            )
+        ).all()
+        for membership in all_memberships:
+            memberships_by_class.setdefault(membership.class_id, []).append(membership)
+            if membership.status == "active":
+                all_student_uids.add(membership.student_uid)
+
+    profile_by_uid: dict[str, User] = {}
+    if include_students and all_student_uids:
+        profiles = session.exec(
+            select(User).where(User.uid.in_(all_student_uids))
+        ).all()
+        profile_by_uid = {profile.uid: profile for profile in profiles}
 
     teacher_classes: list[dict[str, Any]] = []
-    for class_id in sorted(class_ids):
-        class_snapshot = database.collection(CLASS_COLLECTION).document(class_id).get()
-        if not class_snapshot.exists:
-            continue
-        class_data = class_snapshot.to_dict() or {}
-        if class_data.get("status") != "active":
-            continue
+    for class_id in active_class_ids:
+        class_data = class_by_id[class_id]
 
-        assignment_records = [
-            record.to_dict() or {}
-            for record in database.collection(ASSIGNMENT_COLLECTION)
-            .where(filter=FieldFilter("class_id", "==", class_id))
-            .stream()
-        ]
         subject_entries: list[dict[str, Any]] = []
         seen_subject_ids: set[str] = set()
-        for assignment in assignment_records:
-            if (
-                assignment.get("status") != "active"
-                or assignment.get("teacher_uid") != teacher_uid
-            ):
+        for assignment in assignments_by_class.get(class_id, []):
+            if assignment.status != "active" or assignment.teacher_uid != teacher_uid:
                 continue
-            subject_id = assignment.get("subject_id")
-            if not isinstance(subject_id, str) or not subject_id:
-                continue
+            subject_id = assignment.subject_id
             if subject_id in seen_subject_ids:
                 continue
             seen_subject_ids.add(subject_id)
 
-            subject_snapshot = (
-                database.collection(SUBJECT_COLLECTION).document(subject_id).get()
-            )
-            if not subject_snapshot.exists:
+            subject = subject_by_id.get(subject_id)
+            if subject is None:
                 continue
-            subject_data = subject_snapshot.to_dict() or {}
-            teacher_uids = subject_data.get("teacher_ids", [])
-            grade_levels = subject_data.get("grade_levels", [])
             if (
-                subject_data.get("status") != "active"
-                or not isinstance(teacher_uids, (list, tuple))
-                or teacher_uid not in teacher_uids
-                or not isinstance(grade_levels, (list, tuple))
-                or class_data.get("grade_level") not in grade_levels
+                subject.status != "active"
+                or teacher_uid not in (subject.teacher_ids or [])
+                or class_data.grade_level not in (subject.grade_levels or [])
             ):
                 continue
             subject_entries.append(
                 {
                     "id": subject_id,
-                    "name": subject_data.get("name", ""),
-                    "code": subject_data.get("code", ""),
-                    "teacher_uids": list(subject_data.get("teacher_ids", [])),
+                    "name": subject.name,
+                    "code": subject.code,
+                    "teacher_uids": list(subject.teacher_ids or []),
                 }
             )
 
-        if not subject_entries and class_data.get("lead_teacher_uid") != teacher_uid:
+        if not subject_entries and class_data.lead_teacher_uid != teacher_uid:
             continue
 
-        membership_records = [
-            record.to_dict() or {}
-            for record in database.collection(MEMBERSHIP_COLLECTION)
-            .where(filter=FieldFilter("class_id", "==", class_id))
-            .stream()
-        ]
         students: list[dict[str, Any]] = []
         seen_student_uids: set[str] = set()
         active_student_uids: set[str] = set()
-        for membership in membership_records:
-            if membership.get("status") != "active":
+        for membership in memberships_by_class.get(class_id, []):
+            if membership.status != "active":
                 continue
-            student_uid = membership.get("student_uid")
-            if (
-                not isinstance(student_uid, str)
-                or not student_uid
-                or student_uid in seen_student_uids
-            ):
+            student_uid = membership.student_uid
+            if student_uid in seen_student_uids:
                 continue
             seen_student_uids.add(student_uid)
             active_student_uids.add(student_uid)
             if not include_students:
                 continue
-            profile_snapshot = database.collection(USER_COLLECTION).document(student_uid).get()
-            profile = profile_snapshot.to_dict() or {}
+            profile = profile_by_uid.get(student_uid)
             students.append(
                 {
                     "uid": student_uid,
-                    "name": profile.get("name") or profile.get("display_name") or student_uid,
-                    "grade_level": profile.get("grade_level"),
-                    "section": profile.get("section"),
+                    "name": (profile.name if profile else None)
+                    or (profile.display_name if profile else None)
+                    or student_uid,
+                    "grade_level": profile.grade_level if profile else None,
+                    "section": profile.section if profile else None,
                 }
             )
 
         teacher_classes.append(
             {
                 "id": class_id,
-                "name": class_data.get("name", ""),
-                "grade_level": class_data.get("grade_level", ""),
-                "section": class_data.get("section", ""),
-                "status": class_data.get("status", "active"),
-                "lead_teacher_uid": class_data.get("lead_teacher_uid"),
-                "is_adviser": class_data.get("lead_teacher_uid") == teacher_uid,
+                "name": class_data.name,
+                "grade_level": class_data.grade_level,
+                "section": class_data.section,
+                "status": class_data.status,
+                "lead_teacher_uid": class_data.lead_teacher_uid,
+                "is_adviser": class_data.lead_teacher_uid == teacher_uid,
                 "student_count": len(active_student_uids),
                 "students": students,
                 "assigned_subjects": subject_entries,
@@ -518,15 +415,14 @@ def list_teacher_classes(
     )
 
 
+# ---------------------------------------------------------------------------
+# Admin: classes
+# ---------------------------------------------------------------------------
 @router.get("/admin/classes", response_model=list[ClassResponse])
-def list_classes() -> list[ClassResponse]:
-    database = get_database()
-    classes = [
-        class_response(document.id, document.to_dict() or {})
-        for document in database.collection(CLASS_COLLECTION).stream()
-    ]
+def list_classes(session: Session = Depends(get_session)) -> list[ClassResponse]:
+    records = session.exec(select(Class)).all()
     return sorted(
-        classes,
+        (class_response(record) for record in records),
         key=lambda item: (item.grade_level.casefold(), item.section.casefold(), item.id),
     )
 
@@ -536,189 +432,174 @@ def list_classes() -> list[ClassResponse]:
     response_model=ClassResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_class(data: ClassCreateRequest) -> ClassResponse:
-    database = get_database()
+def create_class(
+    data: ClassCreateRequest, session: Session = Depends(get_session)
+) -> ClassResponse:
     if data.lead_teacher_uid is not None:
-        validate_account(database, data.lead_teacher_uid, "teacher")
+        validate_account(session, data.lead_teacher_uid, "teacher")
 
-    class_ref = database.collection(CLASS_COLLECTION).document()
-    class_data = data.model_dump()
-    validate_class_schedule(
-        database,
-        class_data["status"],
-        class_data["grade_level"],
-        class_data["schedule"],
+    schedule = [entry.model_dump() for entry in data.schedule]
+    validate_class_schedule(session, data.status, data.grade_level, schedule)
+
+    now = datetime.now(timezone.utc)
+    record = Class(
+        id=str(uuid.uuid4()),
+        name=data.name,
+        grade_level=data.grade_level,
+        section=data.section,
+        school_year=data.school_year,
+        capacity=data.capacity,
+        status=data.status,
+        lead_teacher_uid=data.lead_teacher_uid,
+        schedule=schedule,
+        created_at=now,
+        updated_at=now,
     )
-    class_data.update(
-        {
-            "created_at": SERVER_TIMESTAMP,
-            "updated_at": SERVER_TIMESTAMP,
-        }
-    )
-
-    @firestore.transactional
-    def save_class(transaction):
-        validate_class_constraints(
-            database,
-            transaction,
-            class_data,
-            current_class_id=class_ref.id,
-        )
-        transaction.create(class_ref, class_data)
-
+    session.add(record)
     try:
-        save_class(database.transaction())
-    except AlreadyExists:
+        session.flush()
+        if record.status == "active" and record.lead_teacher_uid:
+            session.add(
+                ClassAdviserConstraint(
+                    class_id=record.id,
+                    lead_teacher_uid=record.lead_teacher_uid,
+                    school_year=record.school_year,
+                )
+            )
+        session.commit()
+    except IntegrityError:
+        session.rollback()
         raise HTTPException(
             status_code=409,
             detail="A conflicting class or adviser assignment was saved concurrently.",
         ) from None
 
-    return class_response(class_ref.id, class_ref.get().to_dict() or {})
+    session.refresh(record)
+    return class_response(record)
 
 
 @router.get("/admin/classes/{class_id}", response_model=ClassResponse)
-def get_class(class_id: str) -> ClassResponse:
-    validate_path_class_id(class_id)
-    database = get_database()
-    snapshot = database.collection(CLASS_COLLECTION).document(class_id).get()
-    return class_response(class_id, document_data(snapshot, "Class"))
+def get_class(class_id: str, session: Session = Depends(get_session)) -> ClassResponse:
+    validate_document_id(class_id, "class ID")
+    record = session.get(Class, class_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Class not found.")
+    return class_response(record)
 
 
 @router.patch("/admin/classes/{class_id}", response_model=ClassResponse)
-def update_class(class_id: str, data: ClassUpdateRequest) -> ClassResponse:
-    validate_path_class_id(class_id)
-    database = get_database()
-    class_ref = database.collection(CLASS_COLLECTION).document(class_id)
+def update_class(
+    class_id: str, data: ClassUpdateRequest, session: Session = Depends(get_session)
+) -> ClassResponse:
+    validate_document_id(class_id, "class ID")
     changes = data.model_dump(exclude_unset=True)
     if "lead_teacher_uid" in changes and changes["lead_teacher_uid"] is not None:
-        validate_account(database, changes["lead_teacher_uid"], "teacher")
+        validate_account(session, changes["lead_teacher_uid"], "teacher")
 
-    @firestore.transactional
-    def save_class(transaction):
-        current_snapshot = class_ref.get(transaction=transaction)
-        current_data = document_data(current_snapshot, "Class")
-        updated_data = current_data | changes
-        updated_data.setdefault("school_year", current_school_year())
-        updated_data.setdefault("capacity", None)
-        if "section" in changes or "grade_level" in changes:
-            updated_data["name"] = (
-                f"{updated_data['grade_level']} - {updated_data['section']}"
-            )
+    record = session.exec(
+        select(Class).where(Class.id == class_id).with_for_update()
+    ).first()
+    if record is None:
+        raise HTTPException(status_code=404, detail="Class not found.")
 
-        if "schedule" in changes or "grade_level" in changes:
-            schedule = changes.get("schedule", current_data.get("schedule", []))
-            schedule = [
-                item.model_dump() if isinstance(item, ClassScheduleEntry) else item
-                for item in schedule
-            ]
-            validate_class_schedule(
-                database,
-                updated_data.get("status", "active"),
-                updated_data.get("grade_level", ""),
-                schedule,
-            )
-            if "schedule" in changes:
-                updated_data["schedule"] = schedule
-                changes["schedule"] = schedule
+    old_lead_teacher_uid = record.lead_teacher_uid
+    old_school_year = record.school_year
 
-        if "capacity" in changes and changes["capacity"] is not None:
-            enrolled_count = active_membership_count(
-                database,
-                class_id,
-                transaction,
-            )
-            if changes["capacity"] < enrolled_count:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Capacity cannot be lower than the {enrolled_count} "
-                        "students already enrolled."
-                    ),
-                )
-
-        validate_class_constraints(
-            database,
-            transaction,
-            updated_data,
-            current_class_id=class_id,
+    if "section" in changes or "grade_level" in changes:
+        changes["name"] = (
+            f"{changes.get('grade_level', record.grade_level)} - "
+            f"{changes.get('section', record.section)}"
         )
-        changes["updated_at"] = SERVER_TIMESTAMP
-        transaction.update(class_ref, changes)
-        return updated_data | {"updated_at": SERVER_TIMESTAMP}
+
+    if "schedule" in changes or "grade_level" in changes:
+        schedule = changes.get(
+            "schedule",
+            [entry if isinstance(entry, dict) else entry.model_dump() for entry in record.schedule],
+        )
+        schedule = [
+            entry.model_dump() if isinstance(entry, ClassScheduleEntry) else entry
+            for entry in schedule
+        ]
+        validate_class_schedule(
+            session,
+            changes.get("status", record.status),
+            changes.get("grade_level", record.grade_level),
+            schedule,
+        )
+        if "schedule" in changes:
+            changes["schedule"] = schedule
+
+    if "capacity" in changes and changes["capacity"] is not None:
+        enrolled_count = active_membership_count(session, class_id)
+        if changes["capacity"] < enrolled_count:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Capacity cannot be lower than the {enrolled_count} "
+                    "students already enrolled."
+                ),
+            )
+
+    for field, value in changes.items():
+        setattr(record, field, value)
+    record.updated_at = datetime.now(timezone.utc)
+    session.add(record)
 
     try:
-        save_class(database.transaction())
-    except NotFound:
-        raise HTTPException(status_code=404, detail="Class not found.") from None
-    except AlreadyExists:
+        session.flush()
+
+        new_lead_teacher_uid = record.lead_teacher_uid
+        new_school_year = record.school_year
+        adviser_changed = (
+            old_lead_teacher_uid != new_lead_teacher_uid
+            or old_school_year != new_school_year
+            or ("status" in changes)
+        )
+        if adviser_changed:
+            existing_marker = session.get(ClassAdviserConstraint, class_id)
+            if existing_marker is not None:
+                session.delete(existing_marker)
+                session.flush()
+            if record.status == "active" and new_lead_teacher_uid:
+                session.add(
+                    ClassAdviserConstraint(
+                        class_id=class_id,
+                        lead_teacher_uid=new_lead_teacher_uid,
+                        school_year=new_school_year,
+                    )
+                )
+                session.flush()
+
+        session.commit()
+    except IntegrityError:
+        session.rollback()
         raise HTTPException(
             status_code=409,
             detail="A conflicting class or adviser assignment was saved concurrently.",
         ) from None
 
-    updated_data = class_ref.get().to_dict() or {}
-    return class_response(class_id, updated_data)
+    session.refresh(record)
+    return class_response(record)
 
 
-def validate_assignment_request(
-    database,
-    class_id: str,
-    data: TeacherSubjectAssignmentCreateRequest,
-) -> None:
-    if data.class_id != class_id:
-        raise HTTPException(
-            status_code=422,
-            detail="The assignment class_id must match the requested class.",
-        )
-    class_data = require_active_class(database, class_id)
-    validate_document_id(data.subject_id, "subject ID")
-    subject_snapshot = (
-        database.collection(SUBJECT_COLLECTION).document(data.subject_id).get()
-    )
-    subject = document_data(subject_snapshot, "Subject")
-    validate_account(database, data.teacher_uid, "teacher")
-
-    validate_teacher_subject(subject, data.teacher_uid)
-    validate_subject_class(subject, class_data.get("grade_level", ""))
-
-
-def validate_teacher_subject(subject: dict[str, Any], teacher_uid: str) -> None:
-    teacher_ids = subject.get("teacher_ids", [])
-    if subject.get("status") != "active":
-        raise HTTPException(status_code=422, detail="An active subject is required.")
-    if not isinstance(teacher_ids, (list, tuple)) or teacher_uid not in teacher_ids:
-        raise HTTPException(
-            status_code=422,
-            detail="The teacher is not assigned to this subject.",
-        )
-
-
-def require_active_class_data(class_data: dict[str, Any]) -> None:
-    if class_data.get("status") != "active":
-        raise HTTPException(
-            status_code=409,
-            detail="The class is inactive and cannot accept new assignments or members.",
-        )
-
-
+# ---------------------------------------------------------------------------
+# Admin: teacher assignments
+# ---------------------------------------------------------------------------
 @router.get(
     "/admin/classes/{class_id}/teacher-assignments",
     response_model=list[TeacherSubjectAssignmentResponse],
 )
-def list_teacher_assignments(class_id: str) -> list[TeacherSubjectAssignmentResponse]:
-    validate_path_class_id(class_id)
-    database = get_database()
-    class_snapshot = database.collection(CLASS_COLLECTION).document(class_id).get()
-    document_data(class_snapshot, "Class")
-    assignments = [
-        assignment_response(document.id, document.to_dict() or {})
-        for document in database.collection(ASSIGNMENT_COLLECTION)
-        .where(filter=FieldFilter("class_id", "==", class_id))
-        .stream()
-    ]
+def list_teacher_assignments(
+    class_id: str, session: Session = Depends(get_session)
+) -> list[TeacherSubjectAssignmentResponse]:
+    validate_document_id(class_id, "class ID")
+    if session.get(Class, class_id) is None:
+        raise HTTPException(status_code=404, detail="Class not found.")
+    records = session.exec(
+        select(ClassTeacherAssignment).where(ClassTeacherAssignment.class_id == class_id)
+    ).all()
     return sorted(
-        assignments,
+        (assignment_response(record) for record in records),
         key=lambda item: (item.subject_id, item.teacher_uid, item.id),
     )
 
@@ -727,20 +608,13 @@ def list_teacher_assignments(class_id: str) -> list[TeacherSubjectAssignmentResp
     "/admin/teacher-assignments",
     response_model=list[TeacherSubjectAssignmentResponse],
 )
-def list_all_teacher_assignments() -> list[TeacherSubjectAssignmentResponse]:
-    database = get_database()
-    assignments = [
-        assignment_response(document.id, document.to_dict() or {})
-        for document in database.collection(ASSIGNMENT_COLLECTION).stream()
-    ]
+def list_all_teacher_assignments(
+    session: Session = Depends(get_session),
+) -> list[TeacherSubjectAssignmentResponse]:
+    records = session.exec(select(ClassTeacherAssignment)).all()
     return sorted(
-        assignments,
-        key=lambda item: (
-            item.teacher_uid,
-            item.class_id,
-            item.subject_id,
-            item.id,
-        ),
+        (assignment_response(record) for record in records),
+        key=lambda item: (item.teacher_uid, item.class_id, item.subject_id, item.id),
     )
 
 
@@ -751,121 +625,108 @@ def list_all_teacher_assignments() -> list[TeacherSubjectAssignmentResponse]:
 def create_teacher_assignment(
     class_id: str,
     data: TeacherSubjectAssignmentCreateRequest,
+    session: Session = Depends(get_session),
 ) -> TeacherSubjectAssignmentResponse:
-    validate_path_class_id(class_id)
-    database = get_database()
-    validate_assignment_request(database, class_id, data)
+    validate_document_id(class_id, "class ID")
+    if data.class_id != class_id:
+        raise HTTPException(
+            status_code=422,
+            detail="The assignment class_id must match the requested class.",
+        )
+    class_record = require_active_class(session, class_id)
+    validate_document_id(data.subject_id, "subject ID")
+    subject = session.get(Subject, data.subject_id)
+    if subject is None:
+        raise HTTPException(status_code=404, detail="Subject not found.")
+    validate_account(session, data.teacher_uid, "teacher")
+    validate_teacher_subject(subject, data.teacher_uid)
+    validate_subject_class(subject, class_record.grade_level)
 
-    assignment_id = relationship_document_id(
-        "tsa",
-        class_id,
-        data.subject_id,
-        data.teacher_uid,
+    existing = session.exec(
+        select(ClassTeacherAssignment)
+        .where(ClassTeacherAssignment.class_id == class_id)
+        .where(ClassTeacherAssignment.subject_id == data.subject_id)
+        .where(ClassTeacherAssignment.teacher_uid == data.teacher_uid)
+        .with_for_update()
+    ).first()
+
+    if data.status == "active":
+        conflicting = session.exec(
+            select(ClassTeacherAssignment)
+            .where(ClassTeacherAssignment.class_id == class_id)
+            .where(ClassTeacherAssignment.subject_id == data.subject_id)
+            .where(ClassTeacherAssignment.status == "active")
+        ).first()
+        if conflicting is not None and (
+            existing is None or conflicting.id != existing.id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This subject is already assigned to another teacher in this section.",
+            )
+
+    now = datetime.now(timezone.utc)
+    if existing is not None:
+        if existing.status != data.status:
+            existing.status = data.status
+            existing.updated_at = now
+            session.add(existing)
+            session.commit()
+            session.refresh(existing)
+        return assignment_response(existing)
+
+    record = ClassTeacherAssignment(
+        id=str(uuid.uuid4()),
+        class_id=class_id,
+        subject_id=data.subject_id,
+        teacher_uid=data.teacher_uid,
+        status=data.status,
+        created_at=now,
+        updated_at=now,
     )
-    assignment_ref = database.collection(ASSIGNMENT_COLLECTION).document(assignment_id)
+    session.add(record)
     try:
-        @firestore.transactional
-        def save_assignment(transaction):
-            class_ref = database.collection(CLASS_COLLECTION).document(class_id)
-            class_data = document_data(
-                class_ref.get(transaction=transaction),
-                "Class",
-            )
-            require_active_class_data(class_data)
-
-            subject_ref = database.collection(SUBJECT_COLLECTION).document(
-                data.subject_id
-            )
-            subject = document_data(
-                subject_ref.get(transaction=transaction),
-                "Subject",
-            )
-            validate_teacher_subject(subject, data.teacher_uid)
-            validate_subject_class(subject, class_data.get("grade_level", ""))
-
-            profile_ref = database.collection(USER_COLLECTION).document(
-                data.teacher_uid
-            )
-            profile = document_data(
-                profile_ref.get(transaction=transaction),
-                "User account",
-            )
-            if profile.get("role") != "teacher" or profile.get("status") != "active":
-                raise HTTPException(
-                    status_code=422,
-                    detail="An active teacher account is required.",
-                )
-
-            existing_snapshot = assignment_ref.get(transaction=transaction)
-            conflicting = [
-                snapshot
-                for snapshot in transaction.get(
-                    database.collection(ASSIGNMENT_COLLECTION)
-                )
-                if data.status == "active"
-                and (snapshot.to_dict() or {}).get("class_id") == class_id
-                and (snapshot.to_dict() or {}).get("subject_id") == data.subject_id
-                and (snapshot.to_dict() or {}).get("status") == "active"
-                and snapshot.id != assignment_id
-            ]
-            if conflicting:
-                raise HTTPException(
-                    status_code=409,
-                    detail="This subject is already assigned to another teacher in this section.",
-                )
-
-            if existing_snapshot.exists:
-                existing_data = existing_snapshot.to_dict() or {}
-                if existing_data.get("status") == data.status:
-                    return
-                transaction.update(
-                    assignment_ref,
-                    {"status": data.status, "updated_at": SERVER_TIMESTAMP},
-                )
-                return
-
-            assignment_data = data.model_dump()
-            assignment_data.update(
-                {
-                    "created_at": SERVER_TIMESTAMP,
-                    "updated_at": SERVER_TIMESTAMP,
-                }
-            )
-            transaction.create(assignment_ref, assignment_data)
-
-        save_assignment(database.transaction())
-    except AlreadyExists:
-        concurrent_data = assignment_ref.get().to_dict() or {}
-        if concurrent_data.get("status") == "active":
-            return assignment_response(assignment_id, concurrent_data)
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        existing = session.exec(
+            select(ClassTeacherAssignment)
+            .where(ClassTeacherAssignment.class_id == class_id)
+            .where(ClassTeacherAssignment.subject_id == data.subject_id)
+            .where(ClassTeacherAssignment.teacher_uid == data.teacher_uid)
+        ).first()
+        if existing is not None and existing.status == "active":
+            return assignment_response(existing)
         raise HTTPException(
             status_code=409,
             detail="The teacher assignment changed concurrently.",
         ) from None
-    return assignment_response(assignment_id, assignment_ref.get().to_dict() or {})
+
+    session.refresh(record)
+    return assignment_response(record)
 
 
 def deactivate_relationship(
-    database,
-    collection_name: str,
+    session: Session,
+    model: type,
     class_id: str,
     relationship_id: str,
-    response_factory: Callable[[str, dict[str, Any]], Any],
+    response_factory: Callable[[Any], Any],
     label: str,
 ):
-    validate_path_class_id(class_id)
+    validate_document_id(class_id, "class ID")
     validate_document_id(relationship_id, f"{label} ID")
-    relationship_ref = database.collection(collection_name).document(relationship_id)
-    relationship_data = document_data(relationship_ref.get(), label)
-    if relationship_data.get("class_id") != class_id:
+    record = session.get(model, relationship_id)
+    if record is None or record.class_id != class_id:
         raise HTTPException(status_code=404, detail=f"{label} not found.")
 
-    if relationship_data.get("status") != "inactive":
-        relationship_ref.update(
-            {"status": "inactive", "updated_at": SERVER_TIMESTAMP}
-        )
-        relationship_data = relationship_ref.get().to_dict() or relationship_data
-    return response_factory(relationship_id, relationship_data)
+    if record.status != "inactive":
+        record.status = "inactive"
+        record.updated_at = datetime.now(timezone.utc)
+        session.add(record)
+        session.commit()
+        session.refresh(record)
+    return response_factory(record)
 
 
 @router.delete(
@@ -875,10 +736,11 @@ def deactivate_relationship(
 def deactivate_teacher_assignment(
     class_id: str,
     assignment_id: str,
+    session: Session = Depends(get_session),
 ) -> TeacherSubjectAssignmentResponse:
     return deactivate_relationship(
-        get_database(),
-        ASSIGNMENT_COLLECTION,
+        session,
+        ClassTeacherAssignment,
         class_id,
         assignment_id,
         assignment_response,
@@ -886,22 +748,26 @@ def deactivate_teacher_assignment(
     )
 
 
+# ---------------------------------------------------------------------------
+# Admin: student memberships
+# ---------------------------------------------------------------------------
 @router.get(
     "/admin/classes/{class_id}/memberships",
     response_model=list[StudentMembershipResponse],
 )
-def list_memberships(class_id: str) -> list[StudentMembershipResponse]:
-    validate_path_class_id(class_id)
-    database = get_database()
-    class_snapshot = database.collection(CLASS_COLLECTION).document(class_id).get()
-    document_data(class_snapshot, "Class")
-    memberships = [
-        membership_response(document.id, document.to_dict() or {})
-        for document in database.collection(MEMBERSHIP_COLLECTION)
-        .where(filter=FieldFilter("class_id", "==", class_id))
-        .stream()
-    ]
-    return sorted(memberships, key=lambda item: (item.student_uid, item.id))
+def list_memberships(
+    class_id: str, session: Session = Depends(get_session)
+) -> list[StudentMembershipResponse]:
+    validate_document_id(class_id, "class ID")
+    if session.get(Class, class_id) is None:
+        raise HTTPException(status_code=404, detail="Class not found.")
+    records = session.exec(
+        select(ClassMembership).where(ClassMembership.class_id == class_id)
+    ).all()
+    return sorted(
+        (membership_response(record) for record in records),
+        key=lambda item: (item.student_uid, item.id),
+    )
 
 
 @router.post(
@@ -911,119 +777,86 @@ def list_memberships(class_id: str) -> list[StudentMembershipResponse]:
 def create_membership(
     class_id: str,
     data: StudentMembershipCreateRequest,
+    session: Session = Depends(get_session),
 ) -> StudentMembershipResponse:
-    validate_path_class_id(class_id)
+    validate_document_id(class_id, "class ID")
     if data.class_id != class_id:
         raise HTTPException(
             status_code=422,
             detail="The membership class_id must match the requested class.",
         )
-    database = get_database()
-    class_data = require_active_class(database, class_id)
+    class_record = require_active_class(session, class_id)
     validate_student_membership_eligibility(
-        database,
-        data.student_uid,
-        class_data.get("grade_level"),
+        session, data.student_uid, class_record.grade_level
     )
 
-    membership_id = relationship_document_id(
-        "mem",
-        class_id,
-        data.student_uid,
-    )
-    membership_ref = database.collection(MEMBERSHIP_COLLECTION).document(membership_id)
-    try:
-        @firestore.transactional
-        def save_membership(transaction):
-            class_ref = database.collection(CLASS_COLLECTION).document(class_id)
-            class_data = document_data(
-                class_ref.get(transaction=transaction),
-                "Class",
-            )
-            require_active_class_data(class_data)
+    existing = session.exec(
+        select(ClassMembership)
+        .where(ClassMembership.class_id == class_id)
+        .where(ClassMembership.student_uid == data.student_uid)
+        .with_for_update()
+    ).first()
+    if existing is not None and existing.status == "active":
+        return membership_response(existing)
 
-            profile_ref = database.collection(USER_COLLECTION).document(
-                data.student_uid
-            )
-            profile = document_data(
-                profile_ref.get(transaction=transaction),
-                "User account",
-            )
-            if (
-                profile.get("role") != "student"
-                or profile.get("status") != "active"
-                or profile.get("grade_level") != class_data.get("grade_level")
-            ):
+    if data.status == "active":
+        if class_record.capacity is not None:
+            enrolled_count = active_membership_count(session, class_id)
+            if enrolled_count >= class_record.capacity:
                 raise HTTPException(
-                    status_code=403,
-                    detail="An active student account registered for this grade is required.",
+                    status_code=409,
+                    detail=f"This class is at capacity ({class_record.capacity} students).",
                 )
 
-            existing_snapshot = membership_ref.get(transaction=transaction)
-            existing_data = (
-                existing_snapshot.to_dict() or {} if existing_snapshot.exists else {}
+        other_active = session.exec(
+            select(ClassMembership)
+            .where(ClassMembership.student_uid == data.student_uid)
+            .where(ClassMembership.status == "active")
+            .where(ClassMembership.class_id != class_id)
+        ).first()
+        if other_active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="The student already has an active membership in another class.",
             )
-            if existing_data.get("status") == "active":
-                return
 
-            if data.status == "active":
-                capacity = class_data.get("capacity")
-                if (
-                    capacity is not None
-                    and active_membership_count(
-                        database,
-                        class_id,
-                        transaction,
-                    )
-                    >= capacity
-                ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"This class is at capacity ({capacity} students).",
-                    )
+    now = datetime.now(timezone.utc)
+    if existing is not None:
+        if existing.status != data.status:
+            existing.status = data.status
+            existing.updated_at = now
+            session.add(existing)
+            session.commit()
+            session.refresh(existing)
+        return membership_response(existing)
 
-                memberships_query = database.collection(MEMBERSHIP_COLLECTION).where(
-                    filter=FieldFilter("student_uid", "==", data.student_uid)
-                )
-                active_memberships = transaction.get(memberships_query)
-                if any(
-                    (membership.to_dict() or {}).get("status") == "active"
-                    and (membership.to_dict() or {}).get("class_id") != class_id
-                    for membership in active_memberships
-                ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="The student already has an active membership in another class.",
-                    )
-
-            if existing_snapshot.exists:
-                if existing_data.get("status") == data.status:
-                    return
-                transaction.update(
-                    membership_ref,
-                    {"status": data.status, "updated_at": SERVER_TIMESTAMP},
-                )
-                return
-
-            membership_data = data.model_dump()
-            membership_data.update(
-                {
-                    "created_at": SERVER_TIMESTAMP,
-                    "updated_at": SERVER_TIMESTAMP,
-                }
-            )
-            transaction.create(membership_ref, membership_data)
-
-        save_membership(database.transaction())
-    except AlreadyExists:
-        concurrent_data = membership_ref.get().to_dict() or {}
-        if concurrent_data.get("status") == "active":
-            return membership_response(membership_id, concurrent_data)
+    record = ClassMembership(
+        id=str(uuid.uuid4()),
+        class_id=class_id,
+        student_uid=data.student_uid,
+        status=data.status,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(record)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        existing = session.exec(
+            select(ClassMembership)
+            .where(ClassMembership.class_id == class_id)
+            .where(ClassMembership.student_uid == data.student_uid)
+        ).first()
+        if existing is not None and existing.status == "active":
+            return membership_response(existing)
         raise HTTPException(
             status_code=409,
             detail="The student membership changed concurrently.",
         ) from None
-    return membership_response(membership_id, membership_ref.get().to_dict() or {})
+
+    session.refresh(record)
+    return membership_response(record)
 
 
 @router.delete(
@@ -1033,10 +866,11 @@ def create_membership(
 def deactivate_membership(
     class_id: str,
     membership_id: str,
+    session: Session = Depends(get_session),
 ) -> StudentMembershipResponse:
     return deactivate_relationship(
-        get_database(),
-        MEMBERSHIP_COLLECTION,
+        session,
+        ClassMembership,
         class_id,
         membership_id,
         membership_response,

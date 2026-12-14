@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { authenticatedFetch } from "../../../services/api.js";
+import Spinner from "../../../components/Spinner.jsx";
 import "./QuizResults.css";
 
 function answerLabel(value) {
@@ -337,7 +338,7 @@ export default function QuizResults({ quiz, user, onBack }) {
       </section>
 
       {loading ? (
-        <p className="quiz-loading-message" role="status">Loading quiz results...</p>
+        <Spinner inline label="Loading quiz results..." />
       ) : error ? (
         <div className="quiz-form-message error" role="alert">
           {error}
@@ -402,9 +403,7 @@ export default function QuizResults({ quiz, user, onBack }) {
               >
                 <h4 id="quiz-results-detail-title">Submitted answers</h4>
                 {detailLoading && (
-                  <p className="quiz-loading-message" role="status">
-                    Loading student answers...
-                  </p>
+                  <Spinner inline label="Loading student answers..." />
                 )}
                 {detailError && <p className="quiz-form-message error" role="alert">{detailError}</p>}
                 {!detail && !detailLoading && !detailError && (

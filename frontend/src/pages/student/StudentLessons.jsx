@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import { authenticatedFetch } from "../../services/api.js";
 import {
   auth,
@@ -217,7 +218,7 @@ export default function StudentLessons() {
               Back to Lessons
             </button>
             {isLoadingLesson ? (
-              <p className="student-lessons-state" role="status">Loading lesson...</p>
+              <Spinner inline label="Loading lesson..." />
             ) : lessonError ? (
               <p className="student-lessons-state" role="alert">{lessonError}</p>
             ) : lesson ? (
@@ -243,7 +244,7 @@ export default function StudentLessons() {
             ) : null}
           </div>
         ) : isLoading ? (
-          <p className="student-lessons-state" role="status">Loading available lessons...</p>
+          <Spinner inline label="Loading available lessons..." />
         ) : error ? (
           <div className="student-lessons-state" role="alert">
             <p>{error}</p>

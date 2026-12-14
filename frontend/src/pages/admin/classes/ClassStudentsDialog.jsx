@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import Spinner from "../../../components/Spinner.jsx";
 
 export default function ClassStudentsDialog({
   studentsClass,
@@ -158,7 +159,7 @@ export default function ClassStudentsDialog({
                     </button>
                   </div>
                   {accountsLoading ? (
-                    <p role="status">Loading eligible student accounts...</p>
+                    <Spinner inline label="Loading eligible student accounts..." />
                   ) : accountsError ? (
                     <div className="class-add-students-error" role="alert">
                       <p>{accountsError}</p>

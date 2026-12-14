@@ -6,6 +6,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import "./Dashboard.css";
 
 const USERS_ENDPOINT = "/api/admin/users";
@@ -261,9 +262,7 @@ export default function AdminDashboard() {
     >
       <div className="admin-dashboard">
         {isDashboardLoading && (
-          <p className="admin-dashboard-loading" role="status">
-            Loading dashboard information...
-          </p>
+          <Spinner inline label="Loading dashboard information..." />
         )}
 
         <section className="admin-dashboard-cards" aria-label="System totals">
@@ -295,9 +294,7 @@ export default function AdminDashboard() {
               <a href="/admin/users">View all users →</a>
             </div>
             {usersLoading ? (
-              <p className="admin-dashboard-state" role="status">
-                Loading recent users...
-              </p>
+              <Spinner inline label="Loading recent users..." />
             ) : usersError ? (
               <div className="admin-dashboard-state" role="alert">
                 <p>{usersError}</p>
@@ -361,7 +358,7 @@ export default function AdminDashboard() {
             <div className="admin-overview-group">
               <h4>Accounts</h4>
               {usersLoading ? (
-                <p>Loading account information...</p>
+                <Spinner inline label="Loading account information..." />
               ) : usersError ? (
                 <div>
                   <p>{usersError}</p>
@@ -406,13 +403,13 @@ export default function AdminDashboard() {
                   )}
                 </>
               ) : (
-                <p>Loading class information...</p>
+                <Spinner inline label="Loading class information..." />
               )}
             </div>
             <div className="admin-overview-group">
               <h4>Subjects</h4>
               {subjectsLoading ? (
-                <p>Loading subject information...</p>
+                <Spinner inline label="Loading subject information..." />
               ) : subjectsError ? (
                 <div>
                   <p>{subjectsError}</p>

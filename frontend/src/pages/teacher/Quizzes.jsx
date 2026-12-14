@@ -6,6 +6,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import DraftReview from "./quizzes/QuizDraftReview.jsx";
 import QuizResults from "./quizzes/QuizResults.jsx";
 import TeacherRealtimeHost from "./quizzes/TeacherRealtimeHost.jsx";
@@ -129,6 +130,7 @@ function manilaDateTimeToIso(value) {
 
 export default function TeacherQuizzes() {
   const [authState, setAuthState] = useState("checking");
+  const [showCheckingSpinner, setShowCheckingSpinner] = useState(true);
   const [user, setUser] = useState(null);
   const [lessons, setLessons] = useState([]);
   const [lessonsLoading, setLessonsLoading] = useState(false);
@@ -316,6 +318,11 @@ export default function TeacherQuizzes() {
     } finally {
       setPublishedQuizzesLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => setShowCheckingSpinner(false), 2000);
+    return () => window.clearTimeout(timeoutId);
   }, []);
 
   useEffect(() => {
@@ -948,9 +955,12 @@ export default function TeacherQuizzes() {
     }
   };
 
+  if (authState === "checking") {
+    return showCheckingSpinner ? <Spinner label="Verifying teacher access..." /> : null;
+  }
+
   if (authState !== "authorized") {
     const message = {
-      checking: "Verifying teacher access...",
       unauthenticated: "Sign in to access teacher quiz generation.",
       forbidden: "Teacher access is required to generate and review quizzes.",
       error: "Your teacher account could not be verified. Please sign in again.",
@@ -1578,7 +1588,7 @@ export default function TeacherQuizzes() {
 
           <div className="quiz-records-table-frame">
             {quizDraftsLoading || publishedQuizzesLoading ? (
-              <p className="quiz-loading-message" role="status">Loading quiz records...</p>
+              <Spinner inline label="Loading quiz records..." />
             ) : filteredQuizRecords.length === 0 ? (
               <p className="quiz-empty-message" role="status">
                 {allQuizRecords.length === 0
@@ -1936,9 +1946,7 @@ export default function TeacherQuizzes() {
                 </label>
               </div>
               {teacherClassesLoading && (
-                <p className="quiz-loading-message" role="status">
-                  Loading authorized classes...
-                </p>
+                <Spinner inline label="Loading authorized classes..." />
               )}
               <p className="quiz-help-text">
                 Times use Philippine local time (Asia/Manila).

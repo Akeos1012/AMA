@@ -6,6 +6,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import LessonBlockEditor, {
   MAX_IMPORTED_TEXT_LENGTH,
 } from "./lessons/LessonBlockEditor.jsx";
@@ -104,6 +105,7 @@ function statusMessage(status) {
 
 export default function TeacherLessons() {
   const [authState, setAuthState] = useState("checking");
+  const [showCheckingSpinner, setShowCheckingSpinner] = useState(true);
   const [user, setUser] = useState(null);
   const [lessons, setLessons] = useState([]);
   const [classes, setClasses] = useState([]);
@@ -195,6 +197,11 @@ export default function TeacherLessons() {
     },
     [loadClasses, loadLessons],
   );
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => setShowCheckingSpinner(false), 2000);
+    return () => window.clearTimeout(timeoutId);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -673,9 +680,12 @@ export default function TeacherLessons() {
     }
   };
 
+  if (authState === "checking") {
+    return showCheckingSpinner ? <Spinner label="Verifying teacher access..." /> : null;
+  }
+
   if (authState !== "authorized") {
     const message = {
-      checking: "Verifying teacher access...",
       unauthenticated: "Sign in to manage your lessons.",
       forbidden: "Teacher access is required to manage lessons.",
       error: "Your teacher account could not be verified. Please sign in again.",
@@ -983,9 +993,7 @@ export default function TeacherLessons() {
         </header>
 
         {loading ? (
-          <div className="lesson-list-state" role="status">
-            Loading your lessons...
-          </div>
+          <Spinner inline label="Loading your lessons..." />
         ) : lessonsError ? (
           <div className="lesson-list-state error" role="alert">
             <p>{lessonsError}</p>

@@ -2,25 +2,19 @@ from typing import Any
 
 from fastapi import HTTPException
 from firebase_admin import auth as firebase_auth
-from google.cloud.firestore_v1 import FieldFilter
+from sqlmodel import Session, select
 
-
-USER_COLLECTION = "users"
-CLASS_COLLECTION = "classes"
-SUBJECT_COLLECTION = "subjects"
-ASSIGNMENT_COLLECTION = "class_teacher_assignments"
-MEMBERSHIP_COLLECTION = "class_memberships"
+from app.db.models import Class, ClassMembership, ClassTeacherAssignment, Subject, User
 
 
 def validate_active_account(
-    database,
+    session: Session,
     uid: str,
     role: str,
 ) -> dict[str, Any]:
-    profile_snapshot = database.collection(USER_COLLECTION).document(uid).get()
-    if not profile_snapshot.exists:
+    profile = session.get(User, uid)
+    if profile is None:
         raise HTTPException(status_code=403, detail="An active account is required.")
-    profile = profile_snapshot.to_dict() or {}
 
     try:
         account = firebase_auth.get_user(uid)
@@ -30,80 +24,68 @@ def validate_active_account(
             detail="An active account is required.",
         ) from None
 
-    if (
-        account.disabled
-        or profile.get("status") != "active"
-        or profile.get("role") != role
-    ):
+    if account.disabled or profile.status != "active" or profile.role != role:
         raise HTTPException(status_code=403, detail="An active account is required.")
-    return profile
+    return profile.model_dump()
 
 
-def require_active_class(database, class_id: str) -> dict[str, Any] | None:
-    snapshot = database.collection(CLASS_COLLECTION).document(class_id).get()
-    if not snapshot.exists:
+def require_active_class(session: Session, class_id: str) -> dict[str, Any] | None:
+    record = session.get(Class, class_id)
+    if record is None or record.status != "active":
         return None
-    class_data = snapshot.to_dict() or {}
-    if class_data.get("status") != "active":
-        return None
-    return class_data
+    return record.model_dump()
 
 
-def require_active_subject(database, subject_id: str) -> dict[str, Any] | None:
-    snapshot = database.collection(SUBJECT_COLLECTION).document(subject_id).get()
-    if not snapshot.exists:
+def require_active_subject(session: Session, subject_id: str) -> dict[str, Any] | None:
+    record = session.get(Subject, subject_id)
+    if record is None or record.status != "active":
         return None
-    subject_data = snapshot.to_dict() or {}
-    if subject_data.get("status") != "active":
-        return None
-    return subject_data
+    return record.model_dump()
 
 
 def has_active_assignment(
-    database,
+    session: Session,
     class_id: str,
     subject_id: str,
     teacher_uid: str | None = None,
 ) -> bool:
-    assignments = (
-        database.collection(ASSIGNMENT_COLLECTION)
-        .where(filter=FieldFilter("class_id", "==", class_id))
-        .where(filter=FieldFilter("subject_id", "==", subject_id))
-        .where(filter=FieldFilter("status", "==", "active"))
+    statement = (
+        select(ClassTeacherAssignment)
+        .where(ClassTeacherAssignment.class_id == class_id)
+        .where(ClassTeacherAssignment.subject_id == subject_id)
+        .where(ClassTeacherAssignment.status == "active")
     )
     if teacher_uid is not None:
-        assignments = assignments.where(
-            filter=FieldFilter("teacher_uid", "==", teacher_uid)
-        )
-    return next(iter(assignments.limit(1).stream()), None) is not None
+        statement = statement.where(ClassTeacherAssignment.teacher_uid == teacher_uid)
+    return session.exec(statement.limit(1)).first() is not None
 
 
 def teacher_can_manage_lesson(
-    database,
+    session: Session,
     teacher_uid: str,
     class_id: str,
     subject_id: str,
 ) -> bool:
-    if require_active_class(database, class_id) is None:
+    if require_active_class(session, class_id) is None:
         return False
-    subject = require_active_subject(database, subject_id)
+    subject = require_active_subject(session, subject_id)
     if subject is None:
         return False
     teacher_ids = subject.get("teacher_ids", [])
     return (
         isinstance(teacher_ids, (list, tuple))
         and teacher_uid in teacher_ids
-        and has_active_assignment(database, class_id, subject_id, teacher_uid)
+        and has_active_assignment(session, class_id, subject_id, teacher_uid)
     )
 
 
 def require_teacher_lesson_access(
-    database,
+    session: Session,
     teacher_uid: str,
     lesson: dict[str, Any],
 ) -> None:
     if not teacher_can_manage_lesson(
-        database,
+        session,
         teacher_uid,
         lesson.get("class_id", ""),
         lesson.get("subject_id", ""),
@@ -115,7 +97,7 @@ def require_teacher_lesson_access(
 
 
 def student_can_read_lesson(
-    database,
+    session: Session,
     student_uid: str,
     lesson: dict[str, Any],
 ) -> bool:
@@ -123,20 +105,16 @@ def student_can_read_lesson(
     subject_id = lesson.get("subject_id", "")
     if lesson.get("status") != "published":
         return False
-    if require_active_class(database, class_id) is None:
+    if require_active_class(session, class_id) is None:
         return False
-    if require_active_subject(database, subject_id) is None:
+    if require_active_subject(session, subject_id) is None:
         return False
 
-    memberships = (
-        database.collection(MEMBERSHIP_COLLECTION)
-        .where(filter=FieldFilter("class_id", "==", class_id))
-        .where(filter=FieldFilter("student_uid", "==", student_uid))
-        .where(filter=FieldFilter("status", "==", "active"))
+    membership = session.exec(
+        select(ClassMembership)
+        .where(ClassMembership.class_id == class_id)
+        .where(ClassMembership.student_uid == student_uid)
+        .where(ClassMembership.status == "active")
         .limit(1)
-        .stream()
-    )
-    return (
-        next(iter(memberships), None) is not None
-        and has_active_assignment(database, class_id, subject_id)
-    )
+    ).first()
+    return membership is not None and has_active_assignment(session, class_id, subject_id)

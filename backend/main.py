@@ -19,6 +19,7 @@ from app.api.admin_classes import router as admin_classes_router
 from app.api.admin_classes import teacher_router as teacher_classes_router
 from app.api.lessons import router as lessons_router
 from app.api.quizzes import router as quizzes_router
+from app.api.realtime_websocket import router as realtime_websocket_router
 from app.services.student_quiz_service import run_expiry_sweep
 from app.services.realtime_quiz_service import run_realtime_expiry_sweep
 
@@ -67,10 +68,17 @@ async def lifespan(app: FastAPI):
 
     async def finalize_expired_quizzes():
         logger.info("Quiz expiry worker started (interval=15s).")
+
+        def _run_sweep() -> int:
+            from sqlmodel import Session
+            from app.db.session import get_engine
+
+            with Session(get_engine()) as session:
+                return run_expiry_sweep(session)
+
         while True:
             try:
-                database = firestore.client()
-                finalized = await asyncio.to_thread(run_expiry_sweep, database)
+                finalized = await asyncio.to_thread(_run_sweep)
                 if finalized:
                     logger.info("Quiz expiry sweep completed: finalized=%d", finalized)
                 else:
@@ -81,11 +89,18 @@ async def lifespan(app: FastAPI):
 
     async def advance_realtime_quizzes():
         logger.info("Realtime quiz progression worker started (interval=1s).")
+
+        def _run_realtime_sweep() -> int:
+            from sqlmodel import Session
+            from app.db.session import get_engine
+
+            with Session(get_engine()) as session:
+                return run_realtime_expiry_sweep(session)
+
         while True:
             next_run = asyncio.get_running_loop().time() + 1
             try:
-                database = firestore.client()
-                advanced = await asyncio.to_thread(run_realtime_expiry_sweep, database)
+                advanced = await asyncio.to_thread(_run_realtime_sweep)
                 if advanced:
                     logger.info(
                         "Realtime quiz progression sweep completed: advanced=%d",
@@ -133,3 +148,4 @@ app.include_router(admin_classes_router, prefix="/api")
 app.include_router(teacher_classes_router, prefix="/api")
 app.include_router(lessons_router, prefix="/api")
 app.include_router(quizzes_router, prefix="/api")
+app.include_router(realtime_websocket_router, prefix="/api")

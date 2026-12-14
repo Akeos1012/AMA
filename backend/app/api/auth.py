@@ -151,6 +151,11 @@ def verify_firebase_token(
             credentials.credentials,
             app=app,
             check_revoked=True,
+            # Firebase defaults to zero clock-skew tolerance, which makes
+            # verification fail intermittently ("Token used too early") on
+            # any machine whose clock isn't perfectly synced to the second
+            # against the token issuer's. A small leeway absorbs that.
+            clock_skew_seconds=10,
         )
     except firebase_auth.ExpiredIdTokenError:
         _log_auth_event(

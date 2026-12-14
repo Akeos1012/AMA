@@ -12,6 +12,7 @@ import {
 } from "../../services/firebase.js";
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
+import Spinner from "../../components/Spinner.jsx";
 import { classGrades } from "./classesMockData.js";
 import { parseClassStudentsCsv } from "./classes/classCsv.js";
 import ClassFormDialog from "./classes/ClassFormDialog.jsx";
@@ -2068,9 +2069,7 @@ export default function Classes() {
                     </span>
                   </div>
                   {assignmentsLoading ? (
-                    <p className="class-schedule-empty">
-                      Loading teaching assignments...
-                    </p>
+                    <Spinner inline label="Loading teaching assignments..." />
                   ) : assignmentsError ? (
                     <p className="class-schedule-empty">
                       Teacher assignments are not available yet.
@@ -2194,7 +2193,7 @@ export default function Classes() {
                     </button>
                   </div>
                   {subjectsLoading ? (
-                    <p className="class-schedule-empty">Loading subjects...</p>
+                    <Spinner inline label="Loading subjects..." />
                   ) : (selectedClass.schedule ?? []).length ? (
                     <div className="class-schedule-list">
                       {weekdays.map((day) => {

@@ -1,11 +1,15 @@
+import uuid
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from firebase_admin import auth as firebase_auth, firestore
-from google.cloud.firestore_v1 import SERVER_TIMESTAMP
+from firebase_admin import auth as firebase_auth
 from pydantic import BaseModel, Field
+from sqlmodel import Session, select
 
 from app.api.auth import require_admin
+from app.db.models import Subject, User
+from app.db.session import get_session
 
 router = APIRouter()
 
@@ -39,10 +43,6 @@ class UpdateSubjectRequest(BaseModel):
     remove_teacher_ids: list[str] = Field(default_factory=list)
 
 
-def get_database():
-    return firestore.client()
-
-
 def normalize_subject_name(value: str) -> str:
     name = value.strip()
     if not name:
@@ -67,7 +67,7 @@ def validate_grade_levels(grade_levels: list[str]) -> list[str]:
     return cleaned
 
 
-def validate_teacher_ids(database, teacher_ids: list[str]) -> list[str]:
+def validate_teacher_ids(session: Session, teacher_ids: list[str]) -> list[str]:
     cleaned = list(dict.fromkeys(teacher_id.strip() for teacher_id in teacher_ids))
     if any(not teacher_id for teacher_id in cleaned):
         raise HTTPException(status_code=422, detail="Teacher IDs must not be empty.")
@@ -81,13 +81,13 @@ def validate_teacher_ids(database, teacher_ids: list[str]) -> list[str]:
                 detail="One or more selected teachers could not be found.",
             ) from None
 
-        profile_snapshot = database.collection("users").document(teacher_id).get()
-        profile = profile_snapshot.to_dict() or {}
+        profile = session.get(User, teacher_id)
         if (
             user.disabled
             or (user.custom_claims or {}).get("role") != "teacher"
-            or profile.get("role") != "teacher"
-            or profile.get("status") != "active"
+            or profile is None
+            or profile.role != "teacher"
+            or profile.status != "active"
         ):
             raise HTTPException(
                 status_code=422,
@@ -97,71 +97,73 @@ def validate_teacher_ids(database, teacher_ids: list[str]) -> list[str]:
     return cleaned
 
 
-def ensure_unique_code(database, code: str, excluded_subject_id: str | None = None):
-    for document in database.collection("subjects").stream():
-        if document.id == excluded_subject_id:
+def ensure_unique_code(
+    session: Session, code: str, excluded_subject_id: str | None = None
+):
+    statement = select(Subject).where(Subject.code == code)
+    for subject in session.exec(statement):
+        if subject.id == excluded_subject_id:
             continue
-        if str((document.to_dict() or {}).get("code", "")).upper() == code:
-            raise HTTPException(
-                status_code=409,
-                detail="A subject with this code already exists.",
-            )
+        raise HTTPException(
+            status_code=409,
+            detail="A subject with this code already exists.",
+        )
 
 
-def subject_response(document_id: str, data: dict[str, Any]) -> dict[str, Any]:
-    def timestamp_value(value: Any) -> str | None:
-        return value.isoformat() if hasattr(value, "isoformat") else None
-
+def subject_response(subject: Subject) -> dict[str, Any]:
     return {
-        "id": document_id,
-        "name": data.get("name", ""),
-        "code": data.get("code", ""),
-        "description": data.get("description", ""),
-        "grade_levels": data.get("grade_levels", []),
-        "status": data.get("status", "active"),
-        "teacher_ids": data.get("teacher_ids", []),
-        "created_at": timestamp_value(data.get("created_at")),
-        "updated_at": timestamp_value(data.get("updated_at")),
+        "id": subject.id,
+        "name": subject.name,
+        "code": subject.code,
+        "description": subject.description or "",
+        "grade_levels": subject.grade_levels,
+        "status": subject.status,
+        "teacher_ids": subject.teacher_ids,
+        "created_at": subject.created_at.isoformat() if subject.created_at else None,
+        "updated_at": subject.updated_at.isoformat() if subject.updated_at else None,
     }
 
 
 @router.get("/admin/subjects")
 def list_subjects(
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> list[dict[str, Any]]:
-    database = get_database()
-    subjects = [
-        subject_response(document.id, document.to_dict())
-        for document in database.collection("subjects").stream()
-    ]
-    return sorted(subjects, key=lambda subject: subject["name"].lower())
+    subjects = session.exec(select(Subject)).all()
+    return sorted(
+        (subject_response(subject) for subject in subjects),
+        key=lambda subject: subject["name"].lower(),
+    )
 
 
 @router.post("/admin/subjects")
 def create_subject(
     data: CreateSubjectRequest,
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    database = get_database()
     name = normalize_subject_name(data.name)
     code = normalize_subject_code(data.code)
     grade_levels = validate_grade_levels(data.grade_levels)
-    teacher_ids = validate_teacher_ids(database, data.teacher_ids)
-    ensure_unique_code(database, code)
+    teacher_ids = validate_teacher_ids(session, data.teacher_ids)
+    ensure_unique_code(session, code)
 
-    subject_data = {
-        "name": name,
-        "code": code,
-        "description": data.description.strip(),
-        "grade_levels": grade_levels,
-        "status": data.status,
-        "teacher_ids": teacher_ids,
-        "created_at": SERVER_TIMESTAMP,
-        "updated_at": SERVER_TIMESTAMP,
-    }
-    document = database.collection("subjects").document()
-    document.set(subject_data)
-    return subject_response(document.id, subject_data)
+    now = datetime.now(timezone.utc)
+    subject = Subject(
+        id=str(uuid.uuid4()),
+        name=name,
+        code=code,
+        description=data.description.strip(),
+        grade_levels=grade_levels,
+        status=data.status,
+        teacher_ids=teacher_ids,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(subject)
+    session.commit()
+    session.refresh(subject)
+    return subject_response(subject)
 
 
 @router.patch("/admin/subjects/{subject_id}")
@@ -169,12 +171,10 @@ def update_subject(
     subject_id: str,
     data: UpdateSubjectRequest,
     decoded_token: dict[str, Any] = Depends(require_admin),
+    session: Session = Depends(get_session),
 ) -> dict[str, Any]:
-    database = get_database()
-    document = database.collection("subjects").document(subject_id)
-    transaction = database.transaction()
     changes = data.dict(exclude_unset=True)
-    add_teacher_ids = validate_teacher_ids(database, data.add_teacher_ids)
+    add_teacher_ids = validate_teacher_ids(session, data.add_teacher_ids)
     remove_teacher_ids = list(dict.fromkeys(data.remove_teacher_ids))
 
     if set(add_teacher_ids) & set(remove_teacher_ids):
@@ -195,7 +195,7 @@ def update_subject(
         if changes["code"] is None:
             raise HTTPException(status_code=422, detail="Subject code is required.")
         changes["code"] = normalize_subject_code(changes["code"])
-        ensure_unique_code(database, changes["code"], subject_id)
+        ensure_unique_code(session, changes["code"], subject_id)
 
     if "description" in changes:
         if changes["description"] is None:
@@ -216,22 +216,24 @@ def update_subject(
     if not changes and not add_teacher_ids and not remove_teacher_ids:
         raise HTTPException(status_code=422, detail="No subject changes were provided.")
 
-    changes["updated_at"] = SERVER_TIMESTAMP
+    # select(...).with_for_update() takes the row lock that Firestore's
+    # transaction previously provided, for the duration of this request.
+    subject = session.exec(
+        select(Subject).where(Subject.id == subject_id).with_for_update()
+    ).first()
+    if subject is None:
+        raise HTTPException(status_code=404, detail="Subject not found.")
 
-    @firestore.transactional
-    def apply_changes(current_transaction):
-        snapshot = document.get(transaction=current_transaction)
-        if not snapshot.exists:
-            raise HTTPException(status_code=404, detail="Subject not found.")
+    teacher_ids = set(subject.teacher_ids)
+    teacher_ids.update(add_teacher_ids)
+    teacher_ids.difference_update(remove_teacher_ids)
 
-        current_data = snapshot.to_dict()
-        teacher_ids = set(current_data.get("teacher_ids", []))
-        teacher_ids.update(add_teacher_ids)
-        teacher_ids.difference_update(remove_teacher_ids)
-        updated_data = dict(current_data)
-        updated_data.update(changes)
-        updated_data["teacher_ids"] = sorted(teacher_ids)
-        current_transaction.update(document, changes | {"teacher_ids": sorted(teacher_ids)})
-        return subject_response(subject_id, updated_data)
+    for field, value in changes.items():
+        setattr(subject, field, value)
+    subject.teacher_ids = sorted(teacher_ids)
+    subject.updated_at = datetime.now(timezone.utc)
 
-    return apply_changes(transaction)
+    session.add(subject)
+    session.commit()
+    session.refresh(subject)
+    return subject_response(subject)
