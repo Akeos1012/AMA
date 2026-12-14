@@ -66,6 +66,8 @@ export default function QuizResults({ quiz, user, onBack }) {
   const [visibilitySaving, setVisibilitySaving] = useState(false);
   const [visibilityMessage, setVisibilityMessage] = useState("");
   const [visibilityError, setVisibilityError] = useState("");
+  // "" shows every section; otherwise a class id from results.sections.
+  const [sectionFilter, setSectionFilter] = useState("");
   const detailRequestId = useRef(0);
 
   const loadResults = useCallback(async () => {
@@ -346,25 +348,72 @@ export default function QuizResults({ quiz, user, onBack }) {
             Retry
           </button>
         </div>
-      ) : results ? (
+      ) : results ? (() => {
+        const sections = results.sections ?? [];
+        const multiSection = sections.length > 1;
+        const activeFilter = sections.some((item) => item.class_id === sectionFilter)
+          ? sectionFilter
+          : "";
+        const visibleStudents = activeFilter
+          ? results.students.filter((student) => student.class_id === activeFilter)
+          : results.students;
+        const visibleSubmitted = visibleStudents.filter((student) => student.submitted).length;
+        const summary = activeFilter
+          ? {
+              total: visibleStudents.length,
+              submitted: visibleSubmitted,
+              completion: visibleStudents.length
+                ? Math.round((visibleSubmitted / visibleStudents.length) * 10000) / 100
+                : 0,
+            }
+          : {
+              total: results.total_students_assigned,
+              submitted: results.students_submitted,
+              completion: results.completion_percentage,
+            };
+        return (
         <>
+          {multiSection && (
+            <label className="quiz-results-section-filter">
+              Section
+              <select
+                aria-label="Filter results by section"
+                value={activeFilter}
+                onChange={(event) => setSectionFilter(event.target.value)}
+              >
+                <option value="">All sections ({sections.length})</option>
+                {sections.map((item) => (
+                  <option key={item.class_id} value={item.class_id}>
+                    {[item.grade_level, item.section && `Section ${item.section}`]
+                      .filter(Boolean)
+                      .join(" · ") || item.class_id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="quiz-results-summary" aria-label="Quiz completion summary">
-            <p><strong>Total students assigned:</strong> {results.total_students_assigned}</p>
-            <p><strong>Submitted:</strong> {results.students_submitted}</p>
-            <p><strong>Completion:</strong> {results.completion_percentage}%</p>
+            <p><strong>Total students assigned:</strong> {summary.total}</p>
+            <p><strong>Submitted:</strong> {summary.submitted}</p>
+            <p><strong>Completion:</strong> {summary.completion}%</p>
           </div>
 
-          {results.students.length === 0 ? (
+          {visibleStudents.length === 0 ? (
             <p className="quiz-empty-message">No active students are assigned to this class.</p>
           ) : (
             <div className="quiz-results-layout">
               <section aria-labelledby="quiz-results-students-title">
                 <h4 id="quiz-results-students-title">Students</h4>
                 <ul className="quiz-results-student-list">
-                  {results.students.map((student) => (
+                  {visibleStudents.map((student) => (
                     <li key={student.student_uid}>
                       <div>
                         <strong>{student.name}</strong>
+                        {multiSection && student.section && (
+                          <span className="quiz-results-section-tag">
+                            Section {student.section}
+                          </span>
+                        )}
                         <span>{scoreLabel(student.score)}</span>
                         {student.submitted && (
                           <span>
@@ -512,7 +561,8 @@ export default function QuizResults({ quiz, user, onBack }) {
             </div>
           )}
         </>
-      ) : null}
+        );
+      })() : null}
     </section>
   );
 }

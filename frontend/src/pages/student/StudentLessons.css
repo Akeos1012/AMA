@@ -154,3 +154,23 @@
     padding: 16px;
   }
 }
+
+/* Lessons grouped by the teacher's published modules. */
+.page-student-lessons .student-module-list {
+  display: grid;
+  gap: 28px;
+}
+
+.page-student-lessons .student-module-header {
+  margin-bottom: 12px;
+}
+
+.page-student-lessons .student-module-header h4 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.page-student-lessons .student-module-header p {
+  margin: 4px 0 0;
+  opacity: 0.75;
+}

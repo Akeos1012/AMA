@@ -260,6 +260,8 @@ class QuizDraft(BaseModel):
     published_title: NonEmptyText | None = None
     published_description: str | None = None
     target_class_id: NonEmptyText | None = None
+    # Every section the quiz is published to; target_class_id is the primary.
+    target_class_ids: list[NonEmptyText] = Field(default_factory=list)
     published_grade_level: NonEmptyText | None = None
     published_section: NonEmptyText | None = None
     published_by: NonEmptyText | None = None
@@ -348,6 +350,8 @@ class PublishQuizRequest(BaseModel):
     title: NonEmptyText
     description: str | None = None
     target_class_id: NonEmptyText
+    # Optional extra sections; target_class_id is always included.
+    target_class_ids: list[NonEmptyText] | None = None
     opening_at: AwareDatetime
     closing_at: AwareDatetime
 

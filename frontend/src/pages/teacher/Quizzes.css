@@ -2780,3 +2780,17 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Multi-section quiz results */
+.quiz-results-section-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-weight: 600;
+}
+
+.quiz-results-section-tag {
+  font-size: 0.8rem;
+  color: var(--color-muted);
+}

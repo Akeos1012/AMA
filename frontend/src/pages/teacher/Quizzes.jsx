@@ -7,6 +7,7 @@ import {
 import { authenticatedFetch } from "../../services/api.js";
 import PortalLayout from "../../components/PortalLayout.jsx";
 import Spinner from "../../components/Spinner.jsx";
+import SectionPicker from "./SectionPicker.jsx";
 import DraftReview from "./quizzes/QuizDraftReview.jsx";
 import QuizResults from "./quizzes/QuizResults.jsx";
 import TeacherRealtimeHost from "./quizzes/TeacherRealtimeHost.jsx";
@@ -633,7 +634,7 @@ export default function TeacherQuizzes() {
       title: savedDraft.title || "",
       description: savedDraft.description || "",
       gradeLevel: "",
-      section: "",
+      sectionIds: [],
       openingLocal: "",
       closingLocal: "",
     });
@@ -755,16 +756,12 @@ export default function TeacherQuizzes() {
 
     const errors = {};
     if (!publishForm.title.trim()) errors.title = "Quiz title is required.";
-    const matchingClasses = teacherClasses.filter(
-      (item) =>
-        item.grade_level === publishForm.gradeLevel &&
-        item.section === publishForm.section &&
-        (item.assigned_subjects || []).some(
-          (subject) => subject.id === publishDraft.subject_id,
-        ),
-    );
-    if (matchingClasses.length !== 1) {
-      errors.section = "Select a grade and section you are authorized to manage.";
+    // Keep the teacher's pick order; the first section is the primary one.
+    const matchingClasses = publishForm.sectionIds
+      .map((id) => publishableClasses.find((item) => item.id === id))
+      .filter((item) => item && item.grade_level === publishForm.gradeLevel);
+    if (!matchingClasses.length) {
+      errors.section = "Select at least one section you are authorized to manage.";
     }
 
     const openingAt = manilaDateTimeToIso(publishForm.openingLocal);
@@ -782,7 +779,16 @@ export default function TeacherQuizzes() {
     setPublishError("");
     if (Object.keys(errors).length > 0) return;
 
-    if (!window.confirm("Publish this quiz to the selected grade and section?")) return;
+    const sectionCount = matchingClasses.length;
+    if (
+      !window.confirm(
+        `Publish this quiz to ${sectionCount} section${sectionCount === 1 ? "" : "s"}: ${matchingClasses
+          .map((item) => item.section)
+          .join(", ")}?`,
+      )
+    ) {
+      return;
+    }
 
     setIsPublishing(true);
     try {
@@ -796,6 +802,7 @@ export default function TeacherQuizzes() {
             title: publishForm.title.trim(),
             description: publishForm.description.trim() || null,
             target_class_id: matchingClasses[0].id,
+            target_class_ids: matchingClasses.map((item) => item.id),
             opening_at: openingAt,
             closing_at: closingAt,
           }),
@@ -1001,13 +1008,10 @@ export default function TeacherQuizzes() {
       )
     : [];
   const gradeOptions = [...new Set(publishableClasses.map((item) => item.grade_level))].sort();
-  const sectionOptions = [
-    ...new Set(
-      publishableClasses
-        .filter((item) => item.grade_level === publishForm.gradeLevel)
-        .map((item) => item.section),
-    ),
-  ].sort();
+  const sectionOptions = publishableClasses
+    .filter((item) => item.grade_level === publishForm.gradeLevel)
+    .map((item) => ({ id: item.id, label: `Section ${item.section}` }))
+    .sort((left, right) => left.label.localeCompare(right.label));
   const allQuizRecords = [...quizDrafts, ...publishedQuizzes].sort((left, right) => {
     const leftDate = new Date(left.updated_at || left.created_at || "").getTime();
     const rightDate = new Date(right.updated_at || right.created_at || "").getTime();
@@ -1625,9 +1629,20 @@ export default function TeacherQuizzes() {
                     const gradeLevel = isPublished
                       ? record.published_grade_level || assignedClass?.grade_level
                       : assignedClass?.grade_level;
-                    const section = isPublished
-                      ? record.published_section || assignedClass?.section
-                      : assignedClass?.section;
+                    const publishedSections = isPublished && record.target_class_ids?.length
+                      ? record.target_class_ids
+                          .map(
+                            (id) =>
+                              teacherClasses.find((schoolClass) => schoolClass.id === id)
+                                ?.section,
+                          )
+                          .filter(Boolean)
+                      : [];
+                    const section = publishedSections.length > 1
+                      ? publishedSections.join(", ")
+                      : isPublished
+                        ? record.published_section || assignedClass?.section
+                        : assignedClass?.section;
                     const subjectName = subjectOptions.find(
                       (subject) => subject.id === record.subject_id,
                     )?.name;
@@ -1641,7 +1656,11 @@ export default function TeacherQuizzes() {
                         <td data-label="Subject">{subjectName || "—"}</td>
                         <td data-label="Assignment">
                           {gradeLevel
-                            ? `${gradeLevel}${section ? ` · Section ${section}` : ""}`
+                            ? `${gradeLevel}${
+                                section
+                                  ? ` · Section${publishedSections.length > 1 ? "s" : ""} ${section}`
+                                  : ""
+                              }`
                             : "—"}
                         </td>
                         <td data-label="Updated">
@@ -1906,7 +1925,7 @@ export default function TeacherQuizzes() {
                       setPublishForm((current) => ({
                         ...current,
                         gradeLevel: event.target.value,
-                        section: "",
+                        sectionIds: [],
                       }))
                     }
                   >
@@ -1918,33 +1937,22 @@ export default function TeacherQuizzes() {
                     ))}
                   </select>
                 </label>
-                <label className="quiz-edit-field">
-                  Section
-                  <select
-                    aria-label="Section"
-                    value={publishForm.section}
-                    disabled={!publishForm.gradeLevel}
-                    onChange={(event) =>
-                      setPublishForm((current) => ({
-                        ...current,
-                        section: event.target.value,
-                      }))
-                    }
-                  >
-                    <option value="">Select a section</option>
-                    {sectionOptions.map((section) => (
-                      <option key={section} value={section}>
-                        {section}
-                      </option>
-                    ))}
-                  </select>
-                  {publishErrors.section && (
-                    <span className="quiz-field-error" role="alert">
-                      {publishErrors.section}
-                    </span>
-                  )}
-                </label>
               </div>
+              <SectionPicker
+                legend="Sections"
+                options={sectionOptions}
+                value={publishForm.sectionIds}
+                disabled={!publishForm.gradeLevel}
+                onChange={(next) =>
+                  setPublishForm((current) => ({ ...current, sectionIds: next }))
+                }
+                error={publishErrors.section}
+                emptyMessage={
+                  publishForm.gradeLevel
+                    ? "No sections are available for this grade."
+                    : "Select a grade to see its sections."
+                }
+              />
               {teacherClassesLoading && (
                 <Spinner inline label="Loading authorized classes..." />
               )}

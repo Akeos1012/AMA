@@ -8,7 +8,14 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, func, select
 
-from app.db.models import ClassMembership, Quiz, QuizAttempt, QuizAttemptDraft
+from app.db.models import (
+    ClassMembership,
+    Lesson,
+    Quiz,
+    QuizAttempt,
+    QuizAttemptDraft,
+    QuizSection,
+)
 from app.models.student_quiz import (
     StudentQuizListResponse,
     StudentQuizAttemptSaveRequest,
@@ -19,6 +26,7 @@ from app.models.student_quiz import (
 )
 from app.services.lesson_access_service import (
     has_active_assignment,
+    module_audience_class_ids,
     require_active_class,
     require_active_subject,
 )
@@ -91,6 +99,23 @@ def _remaining_seconds(deadline_at: datetime | None) -> int | None:
     return max(0, int(remaining + 0.999))
 
 
+def _quiz_audience_class_ids(session: Session, quiz_data: dict[str, Any]) -> set[str]:
+    """Sections the quiz is published to, falling back to its single
+    primary section (realtime quizzes and older rows have no stored set)."""
+    quiz_id = quiz_data.get("id")
+    stored: set[str] = set()
+    if isinstance(quiz_id, str) and quiz_id:
+        stored = set(
+            session.exec(
+                select(QuizSection.class_id).where(QuizSection.quiz_id == quiz_id)
+            ).all()
+        )
+    if stored:
+        return stored
+    primary = quiz_data.get("target_class_id") or quiz_data.get("class_id")
+    return {primary} if isinstance(primary, str) and primary else set()
+
+
 def _student_can_access_quiz(
     session: Session,
     student_uid: str,
@@ -102,9 +127,8 @@ def _student_can_access_quiz(
     if require_published and quiz_data.get("status") != "published":
         return False
 
-    class_id = quiz_data.get("target_class_id") or quiz_data.get("class_id")
     subject_id = quiz_data.get("subject_id")
-    if not isinstance(class_id, str) or not isinstance(subject_id, str):
+    if not isinstance(subject_id, str):
         return False
 
     available_classes = (
@@ -112,13 +136,24 @@ def _student_can_access_quiz(
         if active_class_ids is not None
         else _active_student_class_ids(session, student_uid)
     )
-    if class_id not in available_classes:
+    candidates = _quiz_audience_class_ids(session, quiz_data) & available_classes
+
+    # A quiz under a lesson in a module is only visible in sections where
+    # that module is published. Results and teacher-run realtime sessions
+    # (require_published=False) are deliberately not affected.
+    if require_published and candidates:
+        lesson_id = quiz_data.get("lesson_id")
+        lesson = session.get(Lesson, lesson_id) if isinstance(lesson_id, str) else None
+        if lesson is not None and lesson.module_id is not None:
+            candidates &= module_audience_class_ids(session, lesson.module_id)
+
+    if not candidates:
         return False
     if require_active_subject(session, subject_id) is None:
         return False
-    if not has_active_assignment(session, class_id, subject_id):
-        return False
-    return True
+    return any(
+        has_active_assignment(session, class_id, subject_id) for class_id in candidates
+    )
 
 
 def _student_question(question: dict[str, Any], question_index: int) -> dict[str, Any]:

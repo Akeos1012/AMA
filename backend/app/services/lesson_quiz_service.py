@@ -35,6 +35,12 @@ from app.services.lesson_access_service import (
     teacher_can_manage_lesson,
 )
 from app.services.quiz_generation_orchestrator import QuizGenerationOrchestrator
+from app.services.section_service import (
+    delete_sections,
+    get_sections,
+    normalize_sections,
+    set_sections,
+)
 from app.services.quiz_generation_service import QuizGenerationServiceError
 from app.validation.lesson_validation import validate_document_id
 from app.validation.quiz_validator import QuizValidator
@@ -331,7 +337,14 @@ def list_published_quizzes(session: Session, teacher_uid: str) -> list[QuizDraft
         quiz_draft_response(
             record.id,
             record.model_dump()
-            | {"availability_status": _publication_status(record.model_dump(), current_time)},
+            | {
+                "availability_status": _publication_status(
+                    record.model_dump(), current_time
+                ),
+                "target_class_ids": get_sections(
+                    session, "quiz", record.id, record.target_class_id
+                ),
+            },
         )
         for record in records
     ]
@@ -510,6 +523,8 @@ def delete_quiz_draft(session: Session, quiz_id: str, teacher_uid: str) -> None:
         raise HTTPException(status_code=404, detail="Quiz draft not found.")
     require_teacher_lesson_access(session, teacher_uid, lesson_data)
 
+    delete_sections(session, "quiz", record.id)
+    session.flush()
     session.delete(record)
     session.commit()
 
@@ -576,7 +591,10 @@ def publish_quiz(
 ) -> QuizDraft:
     """Publish an owned draft to an authorized class with a future schedule."""
     quiz_id = validate_document_id(quiz_id, "quiz ID")
-    target_class_id = validate_document_id(request.target_class_id, "class ID")
+    target_class_ids = normalize_sections(
+        request.target_class_id, request.target_class_ids
+    )
+    target_class_id = target_class_ids[0]
     record = session.get(Quiz, quiz_id)
     if record is None:
         raise HTTPException(status_code=404, detail="Quiz draft not found.")
@@ -615,38 +633,42 @@ def publish_quiz(
         ):
             raise HTTPException(status_code=404, detail="Quiz draft not found.")
         require_teacher_lesson_access(session, teacher_uid, lesson_data)
-        target_class = require_active_class(session, target_class_id)
         target_subject = require_active_subject(session, current["subject_id"])
-        if (
-            target_class is None
-            or target_subject is None
-            or not teacher_can_manage_lesson(
-                session,
-                teacher_uid,
-                target_class_id,
-                current["subject_id"],
-            )
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You are not authorized to publish to the selected class.",
-            )
-        if not isinstance(target_class.get("grade_level"), str) or not isinstance(
-            target_class.get("section"), str
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="The selected class has invalid grade or section data.",
-            )
-        grade_levels = target_subject.get("grade_levels", [])
-        if (
-            not isinstance(grade_levels, (list, tuple))
-            or target_class.get("grade_level") not in grade_levels
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="The subject is not available for the selected class's grade level.",
-            )
+        target_classes = {}
+        for class_id in target_class_ids:
+            target_class = require_active_class(session, class_id)
+            if (
+                target_class is None
+                or target_subject is None
+                or not teacher_can_manage_lesson(
+                    session,
+                    teacher_uid,
+                    class_id,
+                    current["subject_id"],
+                )
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not authorized to publish to one of the selected sections.",
+                )
+            if not isinstance(target_class.get("grade_level"), str) or not isinstance(
+                target_class.get("section"), str
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="A selected section has invalid grade or section data.",
+                )
+            grade_levels = target_subject.get("grade_levels", [])
+            if (
+                not isinstance(grade_levels, (list, tuple))
+                or target_class.get("grade_level") not in grade_levels
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="The subject is not available for a selected section's grade level.",
+                )
+            target_classes[class_id] = target_class
+        target_class = target_classes[target_class_id]
         extracted_lesson = extract_lesson_text(
             lesson_data, lesson_id=current["lesson_id"]
         )
@@ -682,6 +704,9 @@ def publish_quiz(
     record.published_at = now
     record.updated_at = now
     session.add(record)
+    set_sections(session, "quiz", record.id, target_class_ids)
     session.commit()
     session.refresh(record)
-    return quiz_draft_response(quiz_id, record.model_dump())
+    return quiz_draft_response(
+        quiz_id, record.model_dump() | {"target_class_ids": target_class_ids}
+    )

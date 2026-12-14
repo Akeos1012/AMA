@@ -509,3 +509,56 @@
     align-items: stretch;
   }
 }
+
+/* Modules: each module is a card that holds its lessons. */
+.page-teacher-lessons .module-list {
+  display: grid;
+  gap: 16px;
+  padding: 16px;
+}
+
+.page-teacher-lessons .module-card {
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  background: var(--color-white);
+  overflow: hidden;
+}
+
+.page-teacher-lessons .module-card.unassigned {
+  border-style: dashed;
+}
+
+.page-teacher-lessons .module-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.page-teacher-lessons .module-card-header h4 {
+  margin: 0 0 4px;
+  color: var(--color-text);
+}
+
+.page-teacher-lessons .module-card-header p {
+  margin: 2px 0 0;
+}
+
+.page-teacher-lessons .module-card-meta,
+.page-teacher-lessons .module-card-empty {
+  color: var(--color-muted);
+}
+
+.page-teacher-lessons .module-card-hint {
+  color: var(--color-muted);
+  font-size: 0.875rem;
+  font-style: italic;
+}
+
+.page-teacher-lessons .module-card-empty {
+  margin: 0;
+  padding: 14px 16px;
+}

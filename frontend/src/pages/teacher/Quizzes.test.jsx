@@ -680,11 +680,107 @@ describe("teacher quiz review", () => {
     await user.click(screen.getByRole("button", { name: "Confirm and Publish" }));
 
     expect(await screen.findByText("Quiz title is required.")).toBeTruthy();
-    expect(screen.getByText("Select a grade and section you are authorized to manage.")).toBeTruthy();
+    expect(screen.getByText("Select at least one section you are authorized to manage.")).toBeTruthy();
     expect(screen.getByText("Opening date and time are required.")).toBeTruthy();
     expect(
       mocks.authenticatedFetch.mock.calls.some((call) => call[2]?.method === "POST"),
     ).toBe(false);
+  });
+
+  it("publishes a draft to several sections of the same grade", async () => {
+    configureRequests({
+      drafts: [draft],
+      classes: [
+        { id: "class-1", grade_level: "Grade 1", section: "A", assigned_subjects: [{ id: "subject-1", name: "Biology" }] },
+        { id: "class-2", grade_level: "Grade 1", section: "B", assigned_subjects: [{ id: "subject-1", name: "Biology" }] },
+        { id: "class-3", grade_level: "Grade 1", section: "C", assigned_subjects: [{ id: "subject-9", name: "Other" }] },
+      ],
+    });
+    const confirm = vi.fn(() => true);
+    vi.stubGlobal("confirm", confirm);
+    const user = userEvent.setup();
+    await openQuizRecords(user);
+    await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Grade level" }), "Grade 1");
+    // Section C does not teach this quiz's subject, so it is not offered.
+    expect(screen.queryByRole("checkbox", { name: "Section C" })).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: "Section B" }));
+    await user.click(screen.getByRole("checkbox", { name: "Section A" }));
+    fireEvent.change(screen.getByLabelText("Opening date and time"), {
+      target: { value: "2030-01-01T10:00" },
+    });
+    fireEvent.change(screen.getByLabelText("Closing date and time"), {
+      target: { value: "2030-01-02T10:00" },
+    });
+    await user.click(screen.getByRole("button", { name: "Confirm and Publish" }));
+
+    await screen.findByText(/was published\./);
+    expect(confirm).toHaveBeenCalledWith("Publish this quiz to 2 sections: B, A?");
+    const publishCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[2]?.method === "POST" && call[1].endsWith("/publish"),
+    );
+    const body = JSON.parse(publishCall[2].body);
+    expect(body.target_class_id).toBe("class-2");
+    expect(body.target_class_ids).toEqual(["class-2", "class-1"]);
+  });
+
+  it("filters multi-section quiz results by section", async () => {
+    const publishedQuiz = {
+      ...draft,
+      status: "published",
+      published_title: "Shared Quiz",
+      published_grade_level: "Grade 1",
+      published_section: "A",
+      target_class_id: "class-1",
+      target_class_ids: ["class-1", "class-2"],
+      availability_status: "closed",
+    };
+    configureRequests({
+      published: [publishedQuiz],
+      classes: [
+        { id: "class-1", grade_level: "Grade 1", section: "A", assigned_subjects: [{ id: "subject-1", name: "Biology" }] },
+        { id: "class-2", grade_level: "Grade 1", section: "B", assigned_subjects: [{ id: "subject-1", name: "Biology" }] },
+      ],
+      resultsSummary: response(200, {
+        quiz_id: publishedQuiz.id,
+        title: "Shared Quiz",
+        target_grade: "Grade 1",
+        target_section: "A",
+        total_students_assigned: 3,
+        students_submitted: 1,
+        completion_percentage: 33.33,
+        sections: [
+          { class_id: "class-1", grade_level: "Grade 1", section: "A" },
+          { class_id: "class-2", grade_level: "Grade 1", section: "B" },
+        ],
+        students: [
+          { student_uid: "s-a1", name: "Ana", submitted: false, class_id: "class-1", section: "A" },
+          { student_uid: "s-b1", name: "Ben", submitted: true, class_id: "class-2", section: "B",
+            score: { earned_points: 1, possible_points: 1, percentage: 100, is_final: true, pending_essay_count: 0 } },
+          { student_uid: "s-b2", name: "Bea", submitted: false, class_id: "class-2", section: "B" },
+        ],
+      }),
+    });
+    const user = userEvent.setup();
+    await openQuizRecords(user);
+    expect(await screen.findByText(/Sections A, B/)).toBeTruthy();
+    await user.click(await screen.findByRole("button", { name: "View Results" }));
+
+    expect(await screen.findByText("Ana")).toBeTruthy();
+    expect(screen.getByText("Ben")).toBeTruthy();
+    const summary = screen.getByLabelText("Quiz completion summary");
+    expect(within(summary).getByText("3")).toBeTruthy();
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Filter results by section" }),
+      "class-2",
+    );
+    expect(screen.queryByText("Ana")).toBeNull();
+    expect(screen.getByText("Ben")).toBeTruthy();
+    expect(screen.getByText("Bea")).toBeTruthy();
+    expect(within(summary).getByText("2")).toBeTruthy();
+    expect(within(summary).getByText(/50%/)).toBeTruthy();
   });
 
   it("publishes a selected draft to the chosen grade and section with Manila times", async () => {
@@ -697,7 +793,7 @@ describe("teacher quiz review", () => {
     await user.clear(screen.getByRole("textbox", { name: "Publication title" }));
     await user.type(screen.getByRole("textbox", { name: "Publication title" }), "Published copy");
     await user.selectOptions(screen.getByRole("combobox", { name: "Grade level" }), "Grade 1");
-    await user.selectOptions(screen.getByRole("combobox", { name: "Section" }), "A");
+    await user.click(screen.getByRole("checkbox", { name: "Section A" }));
     fireEvent.change(screen.getByLabelText("Opening date and time"), {
       target: { value: "2030-01-01T10:00" },
     });
@@ -714,6 +810,7 @@ describe("teacher quiz review", () => {
     const body = JSON.parse(publishCall[2].body);
     expect(body.title).toBe("Published copy");
     expect(body.target_class_id).toBe("class-1");
+    expect(body.target_class_ids).toEqual(["class-1"]);
     expect(body.opening_at).toBe("2030-01-01T02:00:00.000Z");
     expect(body.closing_at).toBe("2030-01-02T02:00:00.000Z");
     expect(body.teacher_id).toBeUndefined();
@@ -725,7 +822,7 @@ describe("teacher quiz review", () => {
     await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Grade level" }), "Grade 1");
-    await user.selectOptions(screen.getByRole("combobox", { name: "Section" }), "A");
+    await user.click(screen.getByRole("checkbox", { name: "Section A" }));
     fireEvent.change(screen.getByLabelText("Opening date and time"), {
       target: { value: "2030-01-02T10:00" },
     });
@@ -982,7 +1079,7 @@ describe("teacher quiz review", () => {
     await openQuizRecords(user);
     await user.click(await screen.findByRole("button", { name: "Publish Quiz" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Grade level" }), "Grade 1");
-    await user.selectOptions(screen.getByRole("combobox", { name: "Section" }), "A");
+    await user.click(screen.getByRole("checkbox", { name: "Section A" }));
     fireEvent.change(screen.getByLabelText("Opening date and time"), {
       target: { value: "2030-01-01T10:00" },
     });

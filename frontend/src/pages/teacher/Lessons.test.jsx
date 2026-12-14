@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   user: null,
   role: "teacher",
   authenticatedFetch: vi.fn(),
+  modulesFetch: vi.fn(),
 }));
 
 vi.mock("../../services/firebase.js", () => ({
@@ -21,7 +22,12 @@ vi.mock("../../services/firebase.js", () => ({
 }));
 
 vi.mock("../../services/api.js", () => ({
-  authenticatedFetch: (...args) => mocks.authenticatedFetch(...args),
+  // Module requests go to their own mock so existing lesson tests keep their
+  // exact request order and counts.
+  authenticatedFetch: (...args) =>
+    String(args[1]).startsWith("/api/modules")
+      ? mocks.modulesFetch(...args)
+      : mocks.authenticatedFetch(...args),
 }));
 
 const classes = [
@@ -79,13 +85,180 @@ function setupSuccessfulLoads(lessonData = [lesson]) {
 
 async function openPage() {
   render(<TeacherLessons />);
-  await screen.findByRole("heading", { name: "Your lessons" });
+  await screen.findByRole("heading", { name: "Your modules and lessons" });
+}
+
+const draftModule = {
+  id: "module-1",
+  teacher_id: "teacher-1",
+  class_id: "class-1",
+  subject_id: "subject-1",
+  title: "Module 1: Energy",
+  description: null,
+  position: 0,
+  status: "draft",
+  published_at: null,
+  created_at: "2026-12-01T00:00:00Z",
+  updated_at: "2026-12-01T00:00:00Z",
+};
+
+function setupModules(moduleData = []) {
+  mocks.modulesFetch.mockReset();
+  mocks.modulesFetch.mockImplementation(async (_user, endpoint, options) => {
+    if (endpoint === "/api/modules" && !options) return response(200, moduleData);
+    throw new Error(`Unexpected module request: ${endpoint}`);
+  });
 }
 
 beforeEach(() => {
   mocks.user = { uid: "teacher-1", getIdToken: vi.fn() };
   mocks.role = "teacher";
   setupSuccessfulLoads();
+  setupModules();
+});
+
+describe("TeacherLessons modules", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("groups lessons under their module and publishes the module", async () => {
+    setupSuccessfulLoads([{ ...lesson, module_id: "module-1" }]);
+    setupModules([draftModule]);
+    mocks.modulesFetch.mockImplementation(async (_user, endpoint, options) => {
+      if (endpoint === "/api/modules" && !options) return response(200, [draftModule]);
+      if (endpoint === "/api/modules/module-1/publish" && options.method === "POST") {
+        return response(200, { ...draftModule, status: "published" });
+      }
+      throw new Error(`Unexpected module request: ${endpoint}`);
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    await openPage();
+    const card = screen.getByRole("article", { name: "Module Module 1: Energy" });
+    expect(within(card).getByText("Cell Energy")).toBeTruthy();
+    expect(
+      within(card).getByText(/cannot see this module's lessons until the module is published/),
+    ).toBeTruthy();
+
+    await userEvent.click(within(card).getByRole("button", { name: "Publish module" }));
+
+    expect(await screen.findByText("Module published.")).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Unpublish module" })).toBeTruthy();
+  });
+
+  it("creates a module for an authorized class and subject", async () => {
+    setupModules([]);
+    mocks.modulesFetch.mockImplementation(async (_user, endpoint, options) => {
+      if (endpoint === "/api/modules" && !options) return response(200, []);
+      if (endpoint === "/api/modules" && options.method === "POST") {
+        const body = JSON.parse(options.body);
+        return response(201, { ...draftModule, title: body.title });
+      }
+      throw new Error(`Unexpected module request: ${endpoint}`);
+    });
+
+    await openPage();
+    await userEvent.click(screen.getAllByRole("button", { name: "Create module" })[0]);
+    await userEvent.type(screen.getByLabelText("Module title"), "Module 2");
+    await userEvent.click(
+      within(screen.getByRole("region", { name: "Create module" })).getByRole("button", {
+        name: "Create module",
+      }),
+    );
+
+    expect(await screen.findByText("Module created as a draft.")).toBeTruthy();
+    const postCall = mocks.modulesFetch.mock.calls.find((call) => call[2]?.method === "POST");
+    expect(JSON.parse(postCall[2].body)).toMatchObject({
+      title: "Module 2",
+      class_id: "class-1",
+      subject_id: "subject-1",
+    });
+    expect(screen.getByRole("article", { name: "Module Module 2" })).toBeTruthy();
+  });
+
+  it("creates a module for several sections", async () => {
+    setupModules([]);
+    mocks.modulesFetch.mockImplementation(async (_user, endpoint, options) => {
+      if (endpoint === "/api/modules" && !options) return response(200, []);
+      if (endpoint === "/api/modules" && options.method === "POST") {
+        const body = JSON.parse(options.body);
+        return response(201, { ...draftModule, title: body.title, class_ids: body.class_ids });
+      }
+      throw new Error(`Unexpected module request: ${endpoint}`);
+    });
+
+    await openPage();
+    await userEvent.click(screen.getAllByRole("button", { name: "Create module" })[0]);
+    await userEvent.type(screen.getByLabelText("Module title"), "Shared module");
+    const picker = screen.getByRole("group", { name: "Module sections" });
+    // Science is taught only in class-1, so only that section is offered.
+    expect(within(picker).getAllByRole("checkbox")).toHaveLength(1);
+    await userEvent.selectOptions(screen.getByLabelText("Module subject"), "subject-3");
+    expect(within(picker).getAllByRole("checkbox")).toHaveLength(1);
+    await userEvent.selectOptions(screen.getByLabelText("Module subject"), "subject-1");
+    await userEvent.click(within(picker).getByRole("checkbox", { name: /Grade 5/ }));
+    await userEvent.click(
+      within(screen.getByRole("region", { name: "Create module" })).getByRole("button", {
+        name: "Create module",
+      }),
+    );
+
+    expect(await screen.findByText("Module created as a draft.")).toBeTruthy();
+    const postCall = mocks.modulesFetch.mock.calls.find((call) => call[2]?.method === "POST");
+    expect(JSON.parse(postCall[2].body)).toMatchObject({
+      subject_id: "subject-1",
+      class_id: "class-1",
+      class_ids: ["class-1"],
+    });
+  });
+
+  it("only offers a module's own sections to its lessons", async () => {
+    const sharedClasses = [
+      ...classes,
+      {
+        id: "class-3",
+        name: "Grade 5",
+        grade_level: "Grade 5",
+        section: "C",
+        assigned_subjects: [{ id: "subject-1", name: "Science", code: "SCI" }],
+      },
+    ];
+    mocks.authenticatedFetch.mockImplementation(async (_user, endpoint) => {
+      if (endpoint === "/api/lessons") return response(200, []);
+      if (endpoint === "/api/teacher/classes") return response(200, sharedClasses);
+      throw new Error(`Unexpected request: ${endpoint}`);
+    });
+    setupModules([{ ...draftModule, class_ids: ["class-1"] }]);
+
+    await openPage();
+    const card = screen.getByRole("article", { name: "Module Module 1: Energy" });
+    await userEvent.click(within(card).getByRole("button", { name: "Add lesson" }));
+
+    const picker = screen.getByRole("group", { name: "Sections" });
+    const boxes = within(picker).getAllByRole("checkbox");
+    expect(boxes).toHaveLength(2);
+    const [inModule, outside] = boxes;
+    expect(inModule.checked).toBe(true);
+    expect(inModule.disabled).toBe(false);
+    expect(outside.checked).toBe(false);
+    expect(outside.disabled).toBe(true);
+  });
+
+  it("blocks deleting a module that still has lessons", async () => {
+    setupSuccessfulLoads([{ ...lesson, module_id: "module-1" }]);
+    setupModules([draftModule]);
+
+    await openPage();
+    const card = screen.getByRole("article", { name: "Module Module 1: Energy" });
+    await userEvent.click(within(card).getByRole("button", { name: "Delete module" }));
+
+    expect(
+      await screen.findByText("Move or delete this module's lessons before deleting the module."),
+    ).toBeTruthy();
+    expect(mocks.modulesFetch.mock.calls.some((call) => call[2]?.method === "DELETE")).toBe(false);
+  });
 });
 
 afterEach(() => {
@@ -351,6 +524,7 @@ describe("teacher lesson management", () => {
       title: "New topic",
       topic: "Energy",
       class_id: "class-1",
+      class_ids: ["class-1"],
       subject_id: "subject-1",
       content: {
         schema_version: 1,
@@ -692,7 +866,7 @@ describe("teacher lesson management", () => {
     render(<TeacherLessons />);
     expect(await screen.findByText("Loading your lessons...")).toBeTruthy();
     resolveLessons(response(200, []));
-    expect(await screen.findByText("You have not created any accessible lessons yet.")).toBeTruthy();
+    expect(await screen.findByText("You have not created any modules or lessons yet.")).toBeTruthy();
   });
 
   it("displays API errors without dropping teacher-facing context", async () => {
@@ -705,6 +879,6 @@ describe("teacher lesson management", () => {
     await openPage();
 
     expect(await screen.findByText("Lesson content is invalid.")).toBeTruthy();
-    expect(screen.getByText("Your lessons")).toBeTruthy();
+    expect(screen.getByText("Your modules and lessons")).toBeTruthy();
   });
 });

@@ -2,7 +2,7 @@
 import React from "react";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import StudentLessons from "./StudentLessons.jsx";
@@ -85,6 +85,49 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("student lessons", () => {
+  it("groups lessons under published module headings", async () => {
+    const lessonsWithModules = [
+      { ...availableLessons[0], module_id: "module-1" },
+      {
+        id: "rocks-2",
+        title: "Rocks",
+        topic: "Rock cycle",
+        subject_id: "earth-science",
+        published_at: "2026-10-02T00:00:00Z",
+        module_id: null,
+      },
+    ];
+    mocks.authenticatedFetch.mockImplementation((_user, endpoint) => {
+      if (endpoint === "/api/lessons") {
+        return Promise.resolve(response(200, lessonsWithModules));
+      }
+      if (endpoint === "/api/modules") {
+        return Promise.resolve(
+          response(200, [
+            { id: "module-1", title: "Module 1: Earth", description: "Start here." },
+          ]),
+        );
+      }
+      return Promise.resolve(response(404, { detail: "Not found" }));
+    });
+    render(<StudentLessons />);
+
+    const moduleSection = await screen.findByRole("region", { name: "Module 1: Earth" });
+    expect(within(moduleSection).getByRole("heading", { name: "Geology" })).toBeTruthy();
+    expect(within(moduleSection).queryByRole("heading", { name: "Rocks" })).toBeNull();
+    expect(screen.getByText("Start here.")).toBeTruthy();
+    const otherSection = screen.getByRole("region", { name: "Other lessons" });
+    expect(within(otherSection).getByRole("heading", { name: "Rocks" })).toBeTruthy();
+  });
+
+  it("falls back to a flat list when modules cannot be loaded", async () => {
+    render(<StudentLessons />);
+
+    expect(await screen.findByRole("heading", { name: "Geology" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Other lessons" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows only the lessons returned by the authenticated lesson endpoint", async () => {
     render(<StudentLessons />);
 

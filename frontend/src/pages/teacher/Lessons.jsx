@@ -11,6 +11,7 @@ import LessonBlockEditor, {
   MAX_IMPORTED_TEXT_LENGTH,
 } from "./lessons/LessonBlockEditor.jsx";
 import LessonPreview from "./lessons/LessonPreview.jsx";
+import SectionPicker from "./SectionPicker.jsx";
 import {
   importedTextToBlocks,
   hasLessonText,
@@ -74,6 +75,36 @@ function authorizedTeachingPairs(classes) {
   );
 }
 
+function subjectOptionsFromPairs(pairs) {
+  const seen = new Map();
+  pairs.forEach((pair) => {
+    if (!seen.has(pair.subject_id)) {
+      seen.set(pair.subject_id, { id: pair.subject_id, label: pair.subject_label });
+    }
+  });
+  return [...seen.values()];
+}
+
+function sectionOptionsForSubject(classes, subjectId) {
+  return classes
+    .filter((schoolClass) =>
+      (schoolClass.assigned_subjects ?? []).some((subject) => subject.id === subjectId),
+    )
+    .map((schoolClass) => ({ id: schoolClass.id, label: classLabel(schoolClass) }));
+}
+
+function sectionLabels(classes, classIds) {
+  const labels = classIds.map((id) => {
+    const schoolClass = classes.find((item) => item.id === id);
+    return schoolClass ? classLabel(schoolClass) : id;
+  });
+  return labels.length ? labels.join(", ") : "";
+}
+
+function itemSections(item) {
+  return item.class_ids?.length ? item.class_ids : item.class_id ? [item.class_id] : [];
+}
+
 async function responseError(response, fallback) {
   let payload;
   try {
@@ -118,7 +149,9 @@ export default function TeacherLessons() {
   const [initialFormValues, setInitialFormValues] = useState(null);
   const [title, setTitle] = useState("");
   const [topic, setTopic] = useState("");
-  const [classId, setClassId] = useState("");
+  // Selected sections; the first one is the lesson's primary section.
+  const [classIds, setClassIds] = useState([]);
+  const classId = classIds[0] ?? "";
   const [subjectId, setSubjectId] = useState("");
   const [blocks, setBlocks] = useState(EMPTY_CONTENT_BLOCKS);
   const [formError, setFormError] = useState("");
@@ -135,9 +168,21 @@ export default function TeacherLessons() {
   const [importedContentApplied, setImportedContentApplied] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   const [publishingLessonId, setPublishingLessonId] = useState("");
+  const [moduleId, setModuleId] = useState("");
+  const [modules, setModules] = useState([]);
+  const [modulesError, setModulesError] = useState("");
+  const [moduleFormMode, setModuleFormMode] = useState("");
+  const [editingModuleId, setEditingModuleId] = useState("");
+  const [moduleTitle, setModuleTitle] = useState("");
+  const [moduleDescription, setModuleDescription] = useState("");
+  const [moduleSubjectId, setModuleSubjectId] = useState("");
+  const [moduleClassIds, setModuleClassIds] = useState([]);
+  const [moduleFormError, setModuleFormError] = useState("");
+  const [savingModule, setSavingModule] = useState(false);
+  const [busyModuleId, setBusyModuleId] = useState("");
   const publicationInFlight = useRef(false);
   const teachingPairs = useMemo(() => authorizedTeachingPairs(classes), [classes]);
-  const currentFormValues = { title, topic, classId, subjectId, blocks };
+  const currentFormValues = { title, topic, classIds, subjectId, moduleId, blocks };
   const isFormDirty =
     Boolean(formMode) &&
     initialFormValues !== null &&
@@ -188,14 +233,41 @@ export default function TeacherLessons() {
     }
   }, []);
 
+  const loadModules = useCallback(async (activeUser) => {
+    try {
+      const response = await authenticatedFetch(activeUser, "/api/modules");
+      if (!response?.ok) {
+        setModulesError(
+          response
+            ? await responseError(response, "Unable to load your modules right now.")
+            : "Unable to load your modules right now.",
+        );
+        setModules([]);
+        return;
+      }
+      const data = await response.json();
+      if (!Array.isArray(data)) throw new Error("The module response was not a list.");
+      setModules(data);
+      setModulesError("");
+    } catch (error) {
+      console.error("Could not load teacher modules:", error);
+      setModulesError("Unable to load your modules right now.");
+      setModules([]);
+    }
+  }, []);
+
   const refreshData = useCallback(
     async (activeUser) => {
       setLoading(true);
       setFormSuccess("");
-      await Promise.all([loadLessons(activeUser), loadClasses(activeUser)]);
+      await Promise.all([
+        loadLessons(activeUser),
+        loadClasses(activeUser),
+        loadModules(activeUser),
+      ]);
       setLoading(false);
     },
-    [loadClasses, loadLessons],
+    [loadClasses, loadLessons, loadModules],
   );
 
   useEffect(() => {
@@ -246,8 +318,14 @@ export default function TeacherLessons() {
     };
   }, [refreshData]);
 
-  const selectedClass = classes.find((schoolClass) => schoolClass.id === classId);
-  const selectedSubjects = selectedClass?.assigned_subjects ?? [];
+  const subjectOptions = subjectOptionsFromPairs(teachingPairs);
+  const selectedModule = modules.find((module) => module.id === moduleId);
+  const modulesForSelection = modules.filter((module) => module.subject_id === subjectId);
+  const lessonSectionOptions = sectionOptionsForSubject(classes, subjectId).map((option) =>
+    selectedModule && !itemSections(selectedModule).includes(option.id)
+      ? { ...option, disabled: true, hint: "This section is not in the selected module." }
+      : option,
+  );
 
   const resetForm = () => {
     setFormMode("");
@@ -256,8 +334,9 @@ export default function TeacherLessons() {
     setInitialFormValues(null);
     setTitle("");
     setTopic("");
-    setClassId("");
+    setClassIds([]);
     setSubjectId("");
+    setModuleId("");
     setBlocks(EMPTY_CONTENT_BLOCKS);
     setFormError("");
     setFieldErrors({});
@@ -280,7 +359,7 @@ export default function TeacherLessons() {
     resetForm();
   };
 
-  const startCreate = () => {
+  const startCreate = (module = null) => {
     if (
       isFormDirty &&
       !window.confirm("Discard your unsaved lesson changes?")
@@ -291,18 +370,24 @@ export default function TeacherLessons() {
     setFormMode("create");
     setPreviewMode(false);
     const firstPair = teachingPairs[0];
+    const nextSubjectId = module?.subject_id ?? firstPair?.subject_id ?? "";
+    const nextClassIds = module
+      ? itemSections(module)
+      : firstPair
+        ? [firstPair.class_id]
+        : [];
     const newValues = {
       title: "",
       topic: "",
-      classId: firstPair?.class_id ?? "",
-      subjectId: firstPair?.subject_id ?? "",
+      classIds: nextClassIds,
+      subjectId: nextSubjectId,
+      moduleId: module?.id ?? "",
       blocks: EMPTY_CONTENT_BLOCKS,
     };
     setInitialFormValues(JSON.stringify(newValues));
-    if (firstPair) {
-      setClassId(firstPair.class_id);
-      setSubjectId(firstPair.subject_id);
-    }
+    setClassIds(nextClassIds);
+    setSubjectId(nextSubjectId);
+    setModuleId(module?.id ?? "");
   };
 
   const startEdit = (lesson, shouldPreview = false) => {
@@ -313,12 +398,17 @@ export default function TeacherLessons() {
       return false;
     }
     const editBlocks = contentBlocksFromLesson(lesson);
+    const editClassIds = [
+      lesson.class_id,
+      ...itemSections(lesson).filter((id) => id !== lesson.class_id),
+    ];
     setInitialFormValues(
       JSON.stringify({
         title: lesson.title,
         topic: lesson.topic,
-        classId: lesson.class_id,
+        classIds: editClassIds,
         subjectId: lesson.subject_id,
+        moduleId: lesson.module_id ?? "",
         blocks: editBlocks,
       }),
     );
@@ -327,8 +417,9 @@ export default function TeacherLessons() {
     setEditingLessonId(lesson.id);
     setTitle(lesson.title);
     setTopic(lesson.topic);
-    setClassId(lesson.class_id);
+    setClassIds(editClassIds);
     setSubjectId(lesson.subject_id);
+    setModuleId(lesson.module_id ?? "");
     setBlocks(editBlocks);
     setImportFile(null);
     setImportSource("");
@@ -343,10 +434,25 @@ export default function TeacherLessons() {
     return true;
   };
 
-  const changeClass = (nextClassId) => {
-    setClassId(nextClassId);
-    const nextClass = classes.find((schoolClass) => schoolClass.id === nextClassId);
-    setSubjectId(nextClass?.assigned_subjects?.[0]?.id ?? "");
+  const changeSubject = (nextSubjectId) => {
+    setSubjectId(nextSubjectId);
+    // Modules and sections are per subject, so keep only what still fits.
+    setModuleId("");
+    const allowed = new Set(
+      sectionOptionsForSubject(classes, nextSubjectId).map((option) => option.id),
+    );
+    setClassIds((current) => current.filter((id) => allowed.has(id)));
+  };
+
+  const changeModule = (nextModuleId) => {
+    setModuleId(nextModuleId);
+    const nextModule = modules.find((module) => module.id === nextModuleId);
+    if (!nextModule) return;
+    const moduleSections = itemSections(nextModule);
+    setClassIds((current) => {
+      const kept = current.filter((id) => moduleSections.includes(id));
+      return kept.length ? kept : moduleSections;
+    });
   };
 
   const changeBlock = (index, nextBlock) => {
@@ -478,7 +584,7 @@ export default function TeacherLessons() {
     const errors = {};
     if (!title.trim()) errors.title = "Enter a lesson title.";
     if (!topic.trim()) errors.topic = "Enter a lesson topic.";
-    if (!classId) errors.class_id = "Select an authorized class.";
+    if (!classIds.length) errors.class_id = "Select at least one section.";
     if (!subjectId) errors.subject_id = "Select an authorized subject.";
     const invalidBlockIndex = blocks.findIndex((block, index) => blockError(block, index));
     if (blocks.length === 0) {
@@ -530,17 +636,20 @@ export default function TeacherLessons() {
             }
           : { type: "paragraph", text: block.text.trim() },
     );
+    const isEditing = formMode === "edit";
     const payload = {
       title: title.trim(),
       topic: topic.trim(),
-      class_id: classId,
+      class_id: classIds[0],
+      class_ids: classIds,
       subject_id: subjectId,
       content: { schema_version: 1, blocks: contentBlocks },
     };
+    // Edits always send module_id so choosing "No module" can unassign it.
+    if (moduleId || isEditing) payload.module_id = moduleId || null;
 
     setSaving(true);
     try {
-      const isEditing = formMode === "edit";
       const response = await authenticatedFetch(
         user,
         isEditing
@@ -680,6 +789,268 @@ export default function TeacherLessons() {
     }
   };
 
+  const closeModuleForm = () => {
+    setModuleFormMode("");
+    setEditingModuleId("");
+    setModuleTitle("");
+    setModuleDescription("");
+    setModuleSubjectId("");
+    setModuleClassIds([]);
+    setModuleFormError("");
+  };
+
+  const startCreateModule = () => {
+    closeModuleForm();
+    setModuleFormMode("create");
+    setModuleSubjectId(teachingPairs[0]?.subject_id ?? "");
+    setModuleClassIds(teachingPairs[0] ? [teachingPairs[0].class_id] : []);
+    setFormSuccess("");
+    setActionError("");
+  };
+
+  const startEditModule = (module) => {
+    closeModuleForm();
+    setModuleFormMode("edit");
+    setEditingModuleId(module.id);
+    setModuleTitle(module.title);
+    setModuleDescription(module.description ?? "");
+    setModuleSubjectId(module.subject_id);
+    setModuleClassIds(itemSections(module));
+    setFormSuccess("");
+    setActionError("");
+  };
+
+  const saveModule = async (event) => {
+    event.preventDefault();
+    if (savingModule) return;
+    if (!moduleTitle.trim()) {
+      setModuleFormError("Enter a module title.");
+      return;
+    }
+    const isEditing = moduleFormMode === "edit";
+    if (!moduleSubjectId) {
+      setModuleFormError("Select a subject.");
+      return;
+    }
+    if (!moduleClassIds.length) {
+      setModuleFormError("Select at least one section.");
+      return;
+    }
+    const payload = {
+      title: moduleTitle.trim(),
+      description: moduleDescription.trim() || null,
+      class_ids: moduleClassIds,
+    };
+    if (!isEditing) {
+      payload.class_id = moduleClassIds[0];
+      payload.subject_id = moduleSubjectId;
+      payload.position = modules.length;
+    }
+
+    setSavingModule(true);
+    setModuleFormError("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        isEditing ? `/api/modules/${encodeURIComponent(editingModuleId)}` : "/api/modules",
+        {
+          method: isEditing ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!response.ok) {
+        setModuleFormError(
+          await responseError(response, "The module could not be saved. Please try again."),
+        );
+        return;
+      }
+      const saved = await response.json();
+      setModules((current) =>
+        isEditing
+          ? current.map((item) => (item.id === saved.id ? saved : item))
+          : [...current, saved],
+      );
+      closeModuleForm();
+      setFormSuccess(isEditing ? "Module changes saved." : "Module created as a draft.");
+    } catch (error) {
+      console.error("Could not save module:", error);
+      setModuleFormError("Unable to save this module right now. Please try again.");
+    } finally {
+      setSavingModule(false);
+    }
+  };
+
+  const changeModulePublication = async (module) => {
+    if (busyModuleId) return;
+    const shouldPublish = module.status !== "published";
+    const moduleLessons = lessons.filter((lesson) => lesson.module_id === module.id);
+    const publishedCount = moduleLessons.filter((l) => l.status === "published").length;
+    const message = shouldPublish
+      ? `Publish module "${module.title}"? Students will see its ${publishedCount} published lesson(s).${
+          publishedCount < moduleLessons.length
+            ? ` ${moduleLessons.length - publishedCount} draft lesson(s) stay hidden until you publish them.`
+            : ""
+        }`
+      : `Unpublish module "${module.title}"? All of its lessons will be hidden from students.`;
+    if (!window.confirm(message)) return;
+
+    setBusyModuleId(module.id);
+    setActionError("");
+    setFormSuccess("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/modules/${encodeURIComponent(module.id)}/${shouldPublish ? "publish" : "unpublish"}`,
+        { method: "POST" },
+      );
+      if (!response.ok) {
+        setActionError(
+          await responseError(response, "The module status could not be changed."),
+        );
+        return;
+      }
+      const updated = await response.json();
+      setModules((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+      setFormSuccess(shouldPublish ? "Module published." : "Module unpublished.");
+    } catch (error) {
+      console.error("Could not change module publication:", error);
+      setActionError("Unable to change this module right now. Please try again.");
+    } finally {
+      setBusyModuleId("");
+    }
+  };
+
+  const deleteModule = async (module) => {
+    if (busyModuleId) return;
+    if (lessons.some((lesson) => lesson.module_id === module.id)) {
+      setActionError(
+        "Move or delete this module's lessons before deleting the module.",
+      );
+      return;
+    }
+    if (!window.confirm(`Delete module "${module.title}"? This cannot be undone.`)) return;
+
+    setBusyModuleId(module.id);
+    setActionError("");
+    setFormSuccess("");
+    try {
+      const response = await authenticatedFetch(
+        user,
+        `/api/modules/${encodeURIComponent(module.id)}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) {
+        setActionError(await responseError(response, "The module could not be deleted."));
+        return;
+      }
+      setModules((current) => current.filter((item) => item.id !== module.id));
+      if (editingModuleId === module.id) closeModuleForm();
+      setFormSuccess("Module deleted.");
+    } catch (error) {
+      console.error("Could not delete module:", error);
+      setActionError("Unable to delete this module right now. Please try again.");
+    } finally {
+      setBusyModuleId("");
+    }
+  };
+
+  const renderLessonTable = (lessonList) => (
+    <div className="lesson-table-wrap">
+      <table className="lesson-table">
+        <thead>
+          <tr>
+            <th scope="col">Title</th>
+            <th scope="col">Topic</th>
+            <th scope="col">Sections</th>
+            <th scope="col">Subject</th>
+            <th scope="col">Status</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {lessonList.map((lesson) => {
+            const pair = teachingPairs.find(
+              (item) =>
+                item.class_id === lesson.class_id &&
+                item.subject_id === lesson.subject_id,
+            );
+            return (
+              <tr key={lesson.id}>
+                <td data-label="Title">{lesson.title}</td>
+                <td data-label="Topic">{lesson.topic}</td>
+                <td data-label="Sections">
+                  {sectionLabels(classes, itemSections(lesson)) ||
+                    pair?.class_label ||
+                    "Unavailable"}
+                </td>
+                <td data-label="Subject">
+                  {pair?.subject_label || lesson.subject_id || "Unavailable"}
+                </td>
+                <td data-label="Status">
+                  <span className={`lesson-status-badge ${lesson.status}`}>
+                    {lesson.status}
+                  </span>
+                </td>
+                <td data-label="Actions">
+                  <div className="lesson-row-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => startEdit(lesson, true)}
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => startEdit(lesson)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className={lesson.status === "published" ? "secondary-button" : "primary-button"}
+                      disabled={
+                        publishingLessonId === lesson.id ||
+                        deletingLessonId === lesson.id
+                      }
+                      onClick={() => changePublication(lesson)}
+                    >
+                      {publishingLessonId === lesson.id
+                        ? lesson.status === "published"
+                          ? "Unpublishing..."
+                          : "Publishing..."
+                        : lesson.status === "published"
+                          ? "Unpublish"
+                          : "Publish"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lesson-delete-button"
+                      disabled={
+                        deletingLessonId === lesson.id ||
+                        publishingLessonId === lesson.id
+                      }
+                      onClick={() => deleteLesson(lesson)}
+                    >
+                      {deletingLessonId === lesson.id ? "Deleting..." : "Delete"}
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  const moduleIds = new Set(modules.map((module) => module.id));
+  const unassignedLessons = lessons.filter(
+    (lesson) => !lesson.module_id || !moduleIds.has(lesson.module_id),
+  );
+
   if (authState === "checking") {
     return showCheckingSpinner ? <Spinner label="Verifying teacher access..." /> : null;
   }
@@ -707,14 +1078,24 @@ export default function TeacherLessons() {
       title="Lessons"
       description="Create and manage your class lessons."
       headerAction={
-        <button
-          type="button"
-          className="primary-button"
-          disabled={!teachingPairs.length || Boolean(classesError)}
-          onClick={startCreate}
-        >
-          Create lesson
-        </button>
+        <div className="lesson-row-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={!teachingPairs.length || Boolean(classesError)}
+            onClick={startCreateModule}
+          >
+            Create module
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={!teachingPairs.length || Boolean(classesError)}
+            onClick={() => startCreate()}
+          >
+            Create lesson
+          </button>
+        </div>
       }
     >
       {formSuccess && (
@@ -795,10 +1176,9 @@ export default function TeacherLessons() {
               savedStatus={
                 lessons.find((lesson) => lesson.id === editingLessonId)?.status ?? "draft"
               }
-              classLabel={selectedClass ? classLabel(selectedClass) : "Not selected"}
+              classLabel={sectionLabels(classes, classIds) || "Not selected"}
               subjectLabel={
-                selectedSubjects.find((subject) => subject.id === subjectId)?.name ||
-                selectedSubjects.find((subject) => subject.id === subjectId)?.code ||
+                subjectOptions.find((subject) => subject.id === subjectId)?.label ||
                 "Not selected"
               }
             />
@@ -826,38 +1206,49 @@ export default function TeacherLessons() {
                 {fieldErrors.topic && <span className="lesson-field-error">{fieldErrors.topic}</span>}
               </label>
               <label className="lesson-form-field">
-                Class
-                <select
-                  aria-label="Lesson class"
-                  value={classId}
-                  onChange={(event) => changeClass(event.target.value)}
-                >
-                  <option value="">Select a class</option>
-                  {classes.map((schoolClass) => (
-                    <option key={schoolClass.id} value={schoolClass.id}>
-                      {classLabel(schoolClass)}
-                    </option>
-                  ))}
-                </select>
-                {fieldErrors.class_id && <span className="lesson-field-error">{fieldErrors.class_id}</span>}
-              </label>
-              <label className="lesson-form-field">
                 Subject
                 <select
                   aria-label="Lesson subject"
                   value={subjectId}
-                  onChange={(event) => setSubjectId(event.target.value)}
-                  disabled={!selectedSubjects.length}
+                  onChange={(event) => changeSubject(event.target.value)}
+                  disabled={!subjectOptions.length}
                 >
                   <option value="">Select a subject</option>
-                  {selectedSubjects.map((subject) => (
+                  {subjectOptions.map((subject) => (
                     <option key={subject.id} value={subject.id}>
-                      {subject.name || subject.code || subject.id}
+                      {subject.label}
                     </option>
                   ))}
                 </select>
                 {fieldErrors.subject_id && <span className="lesson-field-error">{fieldErrors.subject_id}</span>}
               </label>
+              <label className="lesson-form-field">
+                Module
+                <select
+                  aria-label="Lesson module"
+                  value={moduleId}
+                  onChange={(event) => changeModule(event.target.value)}
+                >
+                  <option value="">No module</option>
+                  {modulesForSelection.map((module) => (
+                    <option key={module.id} value={module.id}>
+                      {module.title}
+                      {module.status === "published" ? "" : " (draft)"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <SectionPicker
+                legend="Sections"
+                options={lessonSectionOptions}
+                value={classIds}
+                onChange={(next) => {
+                  setClassIds(next);
+                  setFieldErrors((current) => ({ ...current, class_id: "" }));
+                }}
+                error={fieldErrors.class_id}
+                emptyMessage="Select a subject to see the sections you teach it in."
+              />
             </div>
 
             <section className="lesson-import-panel" aria-labelledby="lesson-import-title">
@@ -976,11 +1367,94 @@ export default function TeacherLessons() {
         </section>
       )}
 
+      {moduleFormMode && (
+        <section className="lesson-editor-panel" aria-labelledby="module-editor-title">
+          <header className="lesson-panel-header">
+            <div>
+              <h3 id="module-editor-title">
+                {moduleFormMode === "edit" ? "Edit module" : "Create module"}
+              </h3>
+              <p>
+                New modules start as drafts. Publish a module to show its published lessons to students.
+              </p>
+            </div>
+          </header>
+          <form className="lesson-editor-form" onSubmit={saveModule} noValidate>
+            <div className="lesson-metadata-fields">
+              <label className="lesson-form-field">
+                Module title
+                <input
+                  aria-label="Module title"
+                  value={moduleTitle}
+                  onChange={(event) => setModuleTitle(event.target.value)}
+                />
+              </label>
+              <label className="lesson-form-field">
+                Subject
+                <select
+                  aria-label="Module subject"
+                  value={moduleSubjectId}
+                  disabled={moduleFormMode === "edit"}
+                  onChange={(event) => {
+                    const nextSubjectId = event.target.value;
+                    const allowed = new Set(
+                      sectionOptionsForSubject(classes, nextSubjectId).map((option) => option.id),
+                    );
+                    setModuleSubjectId(nextSubjectId);
+                    setModuleClassIds((current) => current.filter((id) => allowed.has(id)));
+                  }}
+                >
+                  <option value="">Select a subject</option>
+                  {subjectOptions.map((subject) => (
+                    <option key={subject.id} value={subject.id}>
+                      {subject.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <SectionPicker
+                legend="Module sections"
+                options={sectionOptionsForSubject(classes, moduleSubjectId)}
+                value={moduleClassIds}
+                onChange={setModuleClassIds}
+                emptyMessage="Select a subject to see the sections you teach it in."
+              />
+              <label className="lesson-form-field">
+                Description (optional)
+                <textarea
+                  aria-label="Module description"
+                  rows={2}
+                  value={moduleDescription}
+                  onChange={(event) => setModuleDescription(event.target.value)}
+                />
+              </label>
+            </div>
+            {moduleFormError && (
+              <p className="lesson-notice error" role="alert">
+                {moduleFormError}
+              </p>
+            )}
+            <footer className="lesson-form-actions">
+              <button type="button" className="secondary-button" onClick={closeModuleForm}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={savingModule}>
+                {savingModule
+                  ? "Saving..."
+                  : moduleFormMode === "edit"
+                    ? "Save module"
+                    : "Create module"}
+              </button>
+            </footer>
+          </form>
+        </section>
+      )}
+
       <section className="lesson-list-panel" aria-labelledby="lesson-list-title">
         <header className="lesson-panel-header">
           <div>
-            <h3 id="lesson-list-title">Your lessons</h3>
-            <p>Only lessons you are currently authorized to manage are listed.</p>
+            <h3 id="lesson-list-title">Your modules and lessons</h3>
+            <p>Publish a module, then publish the lessons inside it. Students only see published lessons in published modules.</p>
           </div>
           <button
             type="button"
@@ -1001,101 +1475,118 @@ export default function TeacherLessons() {
               Retry
             </button>
           </div>
-        ) : lessons.length === 0 ? (
+        ) : lessons.length === 0 && modules.length === 0 ? (
           <div className="lesson-list-state">
-            <p>You have not created any accessible lessons yet.</p>
+            <p>You have not created any modules or lessons yet.</p>
             {teachingPairs.length > 0 && (
-              <button type="button" className="primary-button" onClick={startCreate}>
-                Create your first lesson
+              <button type="button" className="primary-button" onClick={startCreateModule}>
+                Create your first module
               </button>
             )}
           </div>
         ) : (
-          <div className="lesson-table-wrap">
-            <table className="lesson-table">
-              <thead>
-                <tr>
-                  <th scope="col">Title</th>
-                  <th scope="col">Topic</th>
-                  <th scope="col">Class</th>
-                  <th scope="col">Subject</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {lessons.map((lesson) => {
-                  const pair = teachingPairs.find(
-                    (item) =>
-                      item.class_id === lesson.class_id &&
-                      item.subject_id === lesson.subject_id,
-                  );
-                  return (
-                    <tr key={lesson.id}>
-                      <td data-label="Title">{lesson.title}</td>
-                      <td data-label="Topic">{lesson.topic}</td>
-                      <td data-label="Class">
-                        {pair?.class_label || lesson.class_id || "Unavailable"}
-                      </td>
-                      <td data-label="Subject">
-                        {pair?.subject_label || lesson.subject_id || "Unavailable"}
-                      </td>
-                      <td data-label="Status">
-                        <span className={`lesson-status-badge ${lesson.status}`}>
-                          {lesson.status}
+          <div className="module-list">
+            {modulesError && (
+              <p className="lesson-notice error" role="alert">
+                {modulesError}
+              </p>
+            )}
+            {modules.map((module) => {
+              const moduleLessons = lessons.filter(
+                (lesson) => lesson.module_id === module.id,
+              );
+              const pair = teachingPairs.find(
+                (item) =>
+                  item.class_id === module.class_id &&
+                  item.subject_id === module.subject_id,
+              );
+              const busy = busyModuleId === module.id;
+              return (
+                <article
+                  className="module-card"
+                  key={module.id}
+                  aria-label={`Module ${module.title}`}
+                >
+                  <header className="module-card-header">
+                    <div>
+                      <h4>
+                        {module.title}{" "}
+                        <span className={`lesson-status-badge ${module.status}`}>
+                          {module.status}
                         </span>
-                      </td>
-                      <td data-label="Actions">
-                        <div className="lesson-row-actions">
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => startEdit(lesson, true)}
-                          >
-                            Preview
-                          </button>
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => startEdit(lesson)}
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            className={lesson.status === "published" ? "secondary-button" : "primary-button"}
-                            disabled={
-                              publishingLessonId === lesson.id ||
-                              deletingLessonId === lesson.id
-                            }
-                            onClick={() => changePublication(lesson)}
-                          >
-                            {publishingLessonId === lesson.id
-                              ? lesson.status === "published"
-                                ? "Unpublishing..."
-                                : "Publishing..."
-                              : lesson.status === "published"
-                                ? "Unpublish"
-                                : "Publish"}
-                          </button>
-                          <button
-                            type="button"
-                            className="lesson-delete-button"
-                            disabled={
-                              deletingLessonId === lesson.id ||
-                              publishingLessonId === lesson.id
-                            }
-                            onClick={() => deleteLesson(lesson)}
-                          >
-                            {deletingLessonId === lesson.id ? "Deleting..." : "Delete"}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      </h4>
+                      <p className="module-card-meta">
+                        {pair?.subject_label || module.subject_id}
+                        {" · "}
+                        {sectionLabels(classes, itemSections(module))}
+                        {" · "}
+                        {moduleLessons.length} lesson(s)
+                      </p>
+                      {module.description && <p>{module.description}</p>}
+                      {module.status !== "published" && (
+                        <p className="module-card-hint">
+                          Students cannot see this module's lessons until the module is published.
+                        </p>
+                      )}
+                    </div>
+                    <div className="lesson-row-actions">
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => startCreate(module)}
+                      >
+                        Add lesson
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => startEditModule(module)}
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        className={module.status === "published" ? "secondary-button" : "primary-button"}
+                        disabled={busy}
+                        onClick={() => changeModulePublication(module)}
+                      >
+                        {busy
+                          ? "Saving..."
+                          : module.status === "published"
+                            ? "Unpublish module"
+                            : "Publish module"}
+                      </button>
+                      <button
+                        type="button"
+                        className="lesson-delete-button"
+                        disabled={busy}
+                        onClick={() => deleteModule(module)}
+                      >
+                        Delete module
+                      </button>
+                    </div>
+                  </header>
+                  {moduleLessons.length ? (
+                    renderLessonTable(moduleLessons)
+                  ) : (
+                    <p className="module-card-empty">No lessons in this module yet.</p>
+                  )}
+                </article>
+              );
+            })}
+            {unassignedLessons.length > 0 && (
+              <article className="module-card unassigned" aria-label="Lessons without a module">
+                <header className="module-card-header">
+                  <div>
+                    <h4>Lessons without a module</h4>
+                    <p className="module-card-meta">
+                      Edit a lesson and choose a module to move it.
+                    </p>
+                  </div>
+                </header>
+                {renderLessonTable(unassignedLessons)}
+              </article>
+            )}
           </div>
         )}
       </section>

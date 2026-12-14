@@ -9,6 +9,7 @@ from app.models.quiz_results import (
     QuizEssayGradeRequest,
     QuizAttemptOption,
     QuizResultQuestion,
+    QuizResultSection,
     QuizResultsResponse,
     QuizRubricCriterionResult,
     QuizResultScore,
@@ -23,6 +24,7 @@ from app.services.lesson_access_service import (
     require_active_class,
     teacher_can_manage_lesson,
 )
+from app.services.section_service import get_sections
 from app.services.student_quiz_service import _student_can_access_quiz
 from app.validation.lesson_validation import validate_document_id
 
@@ -88,6 +90,37 @@ def _active_roster(session: Session, class_id: str) -> list[tuple[str, str]]:
                 )
             )
     return sorted(roster, key=lambda item: (item[1].casefold(), item[0]))
+
+
+def _quiz_sections(session: Session, quiz: dict[str, Any]) -> list[dict[str, Any]]:
+    """Active sections of a quiz that its teacher still manages, primary first."""
+    sections = []
+    for class_id in get_sections(
+        session, "quiz", quiz["id"], quiz.get("target_class_id")
+    ):
+        class_data = require_active_class(session, class_id)
+        if class_data is not None and teacher_can_manage_lesson(
+            session, quiz["teacher_id"], class_id, quiz["subject_id"]
+        ):
+            sections.append(class_data)
+    return sections
+
+
+def _combined_roster(
+    session: Session,
+    quiz: dict[str, Any],
+) -> tuple[list[tuple[str, str]], dict[str, str], list[dict[str, Any]]]:
+    """Students across all of the quiz's sections, with each one's section."""
+    sections = _quiz_sections(session, quiz)
+    student_section: dict[str, str] = {}
+    names: dict[str, str] = {}
+    for class_data in sections:
+        for student_uid, name in _active_roster(session, class_data["id"]):
+            if student_uid not in student_section:
+                student_section[student_uid] = class_data["id"]
+                names[student_uid] = name
+    roster = sorted(names.items(), key=lambda item: (item[1].casefold(), item[0]))
+    return roster, student_section, sections
 
 
 def _quiz_title(quiz: dict[str, Any]) -> str:
@@ -356,7 +389,7 @@ def _roster_and_attempts(
     list[tuple[str, str]],
     dict[str, list[tuple[str, dict[str, Any]]]],
 ]:
-    roster = _active_roster(session, quiz["target_class_id"])
+    roster, _, _ = _combined_roster(session, quiz)
     attempts = _attempts_by_student(session, quiz_id)
     active_uids = {student_uid for student_uid, _ in roster}
     return roster, {
@@ -374,6 +407,8 @@ def list_quiz_results(
     quiz = _teacher_quiz(session, quiz_id, teacher_uid)
     quiz_id = validate_document_id(quiz_id, "quiz ID")
     roster, attempts = _roster_and_attempts(session, quiz_id, quiz)
+    _, student_section, sections = _combined_roster(session, quiz)
+    sections_by_id = {class_data["id"]: class_data for class_data in sections}
     students: list[QuizStudentResultSummary] = []
     for student_uid, name in roster:
         student_attempts = sorted(
@@ -430,9 +465,28 @@ def list_quiz_results(
                 )
             )
 
+    students = [
+        student.model_copy(
+            update={
+                "class_id": student_section.get(student.student_uid),
+                "section": sections_by_id.get(
+                    student_section.get(student.student_uid), {}
+                ).get("section"),
+            }
+        )
+        for student in students
+    ]
     submitted_count = sum(bool(attempts.get(student_uid)) for student_uid, _ in roster)
     total_students = len(roster)
     return QuizResultsResponse(
+        sections=[
+            QuizResultSection(
+                class_id=class_data["id"],
+                grade_level=class_data.get("grade_level"),
+                section=class_data.get("section"),
+            )
+            for class_data in sections
+        ],
         quiz_id=quiz_id,
         title=_quiz_title(quiz),
         target_grade=quiz.get("published_grade_level"),

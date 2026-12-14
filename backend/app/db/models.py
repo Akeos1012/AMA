@@ -140,6 +140,54 @@ class ClassMembership(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
+# lesson_modules
+# ---------------------------------------------------------------------------
+# A module groups a teacher's lessons for one class + subject. Students only
+# see a module's lessons once both the module and the lesson are published.
+class LessonModule(SQLModel, table=True):
+    __tablename__ = "lesson_modules"
+
+    id: str = Field(primary_key=True)
+    teacher_id: str = Field(foreign_key="users.uid", index=True)
+    class_id: str = Field(foreign_key="classes.id", index=True)
+    subject_id: str = Field(foreign_key="subjects.id", index=True)
+    title: str
+    description: str | None = None
+    position: int = Field(default=0)
+    status: str = Field(default="draft")  # "draft" | "published"
+    published_at: datetime | None = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# Sections a module / lesson / quiz is published to.
+# The owning row's own class_id (target_class_id for quizzes) stays the
+# "primary" section so older code paths keep working; these tables hold the
+# full set, which always includes that primary section.
+# ---------------------------------------------------------------------------
+class ModuleSection(SQLModel, table=True):
+    __tablename__ = "module_sections"
+
+    module_id: str = Field(foreign_key="lesson_modules.id", primary_key=True)
+    class_id: str = Field(foreign_key="classes.id", primary_key=True, index=True)
+
+
+class LessonSection(SQLModel, table=True):
+    __tablename__ = "lesson_sections"
+
+    lesson_id: str = Field(foreign_key="lessons.id", primary_key=True)
+    class_id: str = Field(foreign_key="classes.id", primary_key=True, index=True)
+
+
+class QuizSection(SQLModel, table=True):
+    __tablename__ = "quiz_sections"
+
+    quiz_id: str = Field(foreign_key="quizzes.id", primary_key=True)
+    class_id: str = Field(foreign_key="classes.id", primary_key=True, index=True)
+
+
+# ---------------------------------------------------------------------------
 # lessons
 # ---------------------------------------------------------------------------
 class Lesson(SQLModel, table=True):
@@ -149,6 +197,10 @@ class Lesson(SQLModel, table=True):
     teacher_id: str = Field(foreign_key="users.uid", index=True)
     class_id: str = Field(foreign_key="classes.id", index=True)
     subject_id: str = Field(foreign_key="subjects.id", index=True)
+    # Nullable so lessons created before modules existed keep working.
+    module_id: str | None = Field(
+        default=None, foreign_key="lesson_modules.id", index=True
+    )
     title: str
     topic: str | None = None
     status: str = Field(default="draft")  # "draft" | "published"

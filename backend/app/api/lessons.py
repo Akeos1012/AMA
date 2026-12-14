@@ -31,6 +31,12 @@ from app.models.lesson import (
     LessonResponse,
     LessonUpdateRequest,
 )
+from app.models.module import (
+    ModuleCreateRequest,
+    ModuleResponse,
+    ModuleUpdateRequest,
+)
+from app.services import module_service
 from app.services.quiz_generation_orchestrator import (
     QuizGenerationOrchestrator,
 )
@@ -286,6 +292,95 @@ def delete_lesson(
     teacher_uid = require_role(decoded_token, "teacher")
     validate_active_account(session, teacher_uid, "teacher")
     delete_lesson_service(session, lesson_id, teacher_uid)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------------
+# Modules: teacher-owned groups of lessons with their own publish state.
+# ---------------------------------------------------------------------------
+def require_active_teacher(decoded_token: dict[str, Any], session: Session) -> str:
+    teacher_uid = require_role(decoded_token, "teacher")
+    validate_active_account(session, teacher_uid, "teacher")
+    return teacher_uid
+
+
+@router.post(
+    "/modules",
+    response_model=ModuleResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_module(
+    data: ModuleCreateRequest,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> ModuleResponse:
+    teacher_uid = require_active_teacher(decoded_token, session)
+    return module_service.create_module(session, data, teacher_uid)
+
+
+@router.get("/modules", response_model=list[ModuleResponse])
+def list_modules(
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> list[ModuleResponse]:
+    if decoded_token.get("role") == "teacher":
+        teacher_uid = require_active_teacher(decoded_token, session)
+        return module_service.list_teacher_modules(session, teacher_uid)
+
+    # Students only get published modules that hold a lesson they can read,
+    # so this never reveals modules from other classes.
+    student_uid = require_role(decoded_token, "student")
+    validate_active_account(session, student_uid, "student")
+    visible_lessons = list_lessons_service(session, "student", student_uid)
+    module_ids = {
+        lesson.module_id for lesson in visible_lessons if lesson.module_id
+    }
+    return module_service.list_published_modules(session, module_ids)
+
+
+@router.patch("/modules/{module_id}", response_model=ModuleResponse)
+def update_module(
+    module_id: str,
+    data: ModuleUpdateRequest,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> ModuleResponse:
+    teacher_uid = require_active_teacher(decoded_token, session)
+    return module_service.update_module(session, module_id, data, teacher_uid)
+
+
+@router.post("/modules/{module_id}/publish", response_model=ModuleResponse)
+def publish_module(
+    module_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> ModuleResponse:
+    teacher_uid = require_active_teacher(decoded_token, session)
+    return module_service.set_module_publication_status(
+        session, module_id, teacher_uid, True
+    )
+
+
+@router.post("/modules/{module_id}/unpublish", response_model=ModuleResponse)
+def unpublish_module(
+    module_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> ModuleResponse:
+    teacher_uid = require_active_teacher(decoded_token, session)
+    return module_service.set_module_publication_status(
+        session, module_id, teacher_uid, False
+    )
+
+
+@router.delete("/modules/{module_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_module(
+    module_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> Response:
+    teacher_uid = require_active_teacher(decoded_token, session)
+    module_service.delete_module(session, module_id, teacher_uid)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

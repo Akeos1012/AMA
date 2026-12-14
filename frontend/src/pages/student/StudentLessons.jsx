@@ -87,6 +87,7 @@ function LessonContent({ content }) {
 
 export default function StudentLessons() {
   const [lessons, setLessons] = useState([]);
+  const [modules, setModules] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
   const [retryCount, setRetryCount] = useState(0);
@@ -98,6 +99,17 @@ export default function StudentLessons() {
 
   useEffect(() => {
     let isMounted = true;
+
+    const loadModules = async (user) => {
+      try {
+        const moduleResponse = await authenticatedFetch(user, "/api/modules");
+        const moduleData = moduleResponse?.ok ? await moduleResponse.json() : [];
+        if (isMounted) setModules(Array.isArray(moduleData) ? moduleData : []);
+      } catch (moduleError) {
+        console.error("Could not load student modules:", moduleError);
+        if (isMounted) setModules([]);
+      }
+    };
 
     const loadLessons = async (user) => {
       try {
@@ -116,6 +128,9 @@ export default function StudentLessons() {
           setLessons(data);
           setError("");
         }
+        // Not awaited: module titles only group the list, so the lessons
+        // must not wait on them (or fail because of them).
+        loadModules(user);
       } catch (loadError) {
         console.error("Could not load student lessons:", loadError);
         if (isMounted) setError("Unable to load available lessons. Please try again.");
@@ -190,6 +205,55 @@ export default function StudentLessons() {
   );
   const subject = lesson?.subject_id ?? selectedLessonSummary?.subject_id;
 
+  const renderLessonCards = (lessonList) => (
+    <div className="student-lesson-list">
+      {lessonList.map((item) => {
+        const date = formatPublishedDate(item.published_at);
+        return (
+          <article className="student-lesson-card" key={item.id}>
+            <h4>{item.title}</h4>
+            {item.topic && <p className="student-lesson-card-topic">{item.topic}</p>}
+            <dl className="student-lesson-metadata">
+              {item.subject_id && (
+                <div>
+                  <dt>Subject</dt>
+                  <dd>{item.subject_id}</dd>
+                </div>
+              )}
+              {date && (
+                <div>
+                  <dt>Published</dt>
+                  <dd>{date}</dd>
+                </div>
+              )}
+            </dl>
+            <button
+              type="button"
+              className="student-lessons-button"
+              disabled={isLoadingLesson}
+              onClick={() => openLesson(item.id)}
+            >
+              {isLoadingLesson && selectedLessonId === item.id
+                ? "Loading lesson..."
+                : "Read Lesson"}
+            </button>
+          </article>
+        );
+      })}
+    </div>
+  );
+
+  const moduleGroups = modules
+    .map((module) => ({
+      module,
+      lessons: lessons.filter((item) => item.module_id === module.id),
+    }))
+    .filter((group) => group.lessons.length > 0);
+  const groupedIds = new Set(moduleGroups.map((group) => group.module.id));
+  const otherLessons = lessons.filter(
+    (item) => !item.module_id || !groupedIds.has(item.module_id),
+  );
+
   return (
     <PortalLayout
       role="student"
@@ -261,41 +325,31 @@ export default function StudentLessons() {
           </div>
         ) : lessons.length === 0 ? (
           <p className="student-lessons-state">No lessons are available right now.</p>
+        ) : moduleGroups.length === 0 ? (
+          renderLessonCards(lessons)
         ) : (
-          <div className="student-lesson-list">
-            {lessons.map((item) => {
-              const date = formatPublishedDate(item.published_at);
-              return (
-                <article className="student-lesson-card" key={item.id}>
-                  <h4>{item.title}</h4>
-                  {item.topic && <p className="student-lesson-card-topic">{item.topic}</p>}
-                  <dl className="student-lesson-metadata">
-                    {item.subject_id && (
-                      <div>
-                        <dt>Subject</dt>
-                        <dd>{item.subject_id}</dd>
-                      </div>
-                    )}
-                    {date && (
-                      <div>
-                        <dt>Published</dt>
-                        <dd>{date}</dd>
-                      </div>
-                    )}
-                  </dl>
-                  <button
-                    type="button"
-                    className="student-lessons-button"
-                    disabled={isLoadingLesson}
-                    onClick={() => openLesson(item.id)}
-                  >
-                    {isLoadingLesson && selectedLessonId === item.id
-                      ? "Loading lesson..."
-                      : "Read Lesson"}
-                  </button>
-                </article>
-              );
-            })}
+          <div className="student-module-list">
+            {moduleGroups.map(({ module, lessons: moduleLessons }) => (
+              <section
+                className="student-module"
+                key={module.id}
+                aria-labelledby={`student-module-${module.id}`}
+              >
+                <header className="student-module-header">
+                  <h4 id={`student-module-${module.id}`}>{module.title}</h4>
+                  {module.description && <p>{module.description}</p>}
+                </header>
+                {renderLessonCards(moduleLessons)}
+              </section>
+            ))}
+            {otherLessons.length > 0 && (
+              <section className="student-module" aria-labelledby="student-module-other">
+                <header className="student-module-header">
+                  <h4 id="student-module-other">Other lessons</h4>
+                </header>
+                {renderLessonCards(otherLessons)}
+              </section>
+            )}
           </div>
         )}
       </section>

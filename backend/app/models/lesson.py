@@ -158,6 +158,9 @@ class LessonCreateRequest(BaseModel):
     topic: NonEmptyText
     subject_id: NonEmptyText
     class_id: NonEmptyText
+    # All sections the lesson is published to; class_id is the primary one.
+    class_ids: list[NonEmptyText] | None = None
+    module_id: NonEmptyText | None = None
     content: LessonContent
 
 
@@ -177,6 +180,9 @@ class LessonUpdateRequest(BaseModel):
     topic: NonEmptyText | None = None
     subject_id: NonEmptyText | None = None
     class_id: NonEmptyText
+    class_ids: list[NonEmptyText] | None = None
+    # Explicit null removes the lesson from its module.
+    module_id: NonEmptyText | None = None
     content: LessonContent | None = None
 
     def model_post_init(self, __context: object) -> None:
@@ -184,6 +190,8 @@ class LessonUpdateRequest(BaseModel):
             raise ValueError("At least one lesson field must be provided.")
 
         for field_name in self.model_fields_set:
+            if field_name == "module_id":
+                continue
             if getattr(self, field_name) is None:
                 raise ValueError(f"{field_name} cannot be null.")
 
@@ -199,6 +207,8 @@ class LessonResponse(BaseModel):
     subject_id: NonEmptyText
     class_id: NonEmptyText
     teacher_id: NonEmptyText
+    class_ids: list[NonEmptyText] = Field(default_factory=list)
+    module_id: NonEmptyText | None = None
     status: LessonStatus
     content: LessonContent
     created_at: AwareDatetime

@@ -35,6 +35,17 @@ class QuizStudentResultSummary(BaseModel):
     best_attempt_id: str | None = None
     best_attempt_number: int | None = Field(default=None, ge=1)
     attempts: list[QuizAttemptOption] = Field(default_factory=list)
+    # Section the student belongs to, for quizzes published to many sections.
+    class_id: str | None = None
+    section: str | None = None
+
+
+class QuizResultSection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    class_id: str
+    grade_level: str | None = None
+    section: str | None = None
 
 
 class QuizResultsResponse(BaseModel):
@@ -48,6 +59,7 @@ class QuizResultsResponse(BaseModel):
     students_submitted: int = Field(ge=0)
     completion_percentage: float = Field(ge=0, le=100)
     students: list[QuizStudentResultSummary]
+    sections: list[QuizResultSection] = Field(default_factory=list)
 
 
 class QuizRubricCriterionResult(BaseModel):

@@ -4,7 +4,16 @@ from fastapi import HTTPException
 from firebase_admin import auth as firebase_auth
 from sqlmodel import Session, select
 
-from app.db.models import Class, ClassMembership, ClassTeacherAssignment, Subject, User
+from app.db.models import (
+    Class,
+    ClassMembership,
+    ClassTeacherAssignment,
+    LessonModule,
+    LessonSection,
+    ModuleSection,
+    Subject,
+    User,
+)
 
 
 def validate_active_account(
@@ -96,25 +105,68 @@ def require_teacher_lesson_access(
         )
 
 
+def _stored_sections(session: Session, table: Any, column: str, owner_id: Any) -> set[str]:
+    if not isinstance(owner_id, str) or not owner_id:
+        return set()
+    return set(
+        session.exec(
+            select(table.class_id).where(getattr(table, column) == owner_id)
+        ).all()
+    )
+
+
+def module_audience_class_ids(session: Session, module_id: str) -> set[str]:
+    """Sections a module reaches; empty while the module is a draft."""
+    module = session.get(LessonModule, module_id)
+    if module is None or module.status != "published":
+        return set()
+    return _stored_sections(
+        session, ModuleSection, "module_id", module_id
+    ) or {module.class_id}
+
+
+def lesson_audience_class_ids(session: Session, lesson: dict[str, Any]) -> set[str]:
+    """Sections a published lesson reaches: its own sections, narrowed to its
+    module's sections when it belongs to a module. Empty if the module is a
+    draft. Does not check the lesson's own status."""
+    lesson_sections = _stored_sections(
+        session, LessonSection, "lesson_id", lesson.get("id")
+    ) or {lesson.get("class_id", "")}
+
+    module_id = lesson.get("module_id")
+    if module_id is None:
+        return lesson_sections
+    return lesson_sections & module_audience_class_ids(session, module_id)
+
+
+def student_active_class_ids(session: Session, student_uid: str) -> set[str]:
+    memberships = session.exec(
+        select(ClassMembership)
+        .where(ClassMembership.student_uid == student_uid)
+        .where(ClassMembership.status == "active")
+    ).all()
+    return {
+        membership.class_id
+        for membership in memberships
+        if require_active_class(session, membership.class_id) is not None
+    }
+
+
 def student_can_read_lesson(
     session: Session,
     student_uid: str,
     lesson: dict[str, Any],
+    student_class_ids: set[str] | None = None,
 ) -> bool:
-    class_id = lesson.get("class_id", "")
     subject_id = lesson.get("subject_id", "")
     if lesson.get("status") != "published":
-        return False
-    if require_active_class(session, class_id) is None:
         return False
     if require_active_subject(session, subject_id) is None:
         return False
 
-    membership = session.exec(
-        select(ClassMembership)
-        .where(ClassMembership.class_id == class_id)
-        .where(ClassMembership.student_uid == student_uid)
-        .where(ClassMembership.status == "active")
-        .limit(1)
-    ).first()
-    return membership is not None and has_active_assignment(session, class_id, subject_id)
+    if student_class_ids is None:
+        student_class_ids = student_active_class_ids(session, student_uid)
+    shared = lesson_audience_class_ids(session, lesson) & student_class_ids
+    return any(
+        has_active_assignment(session, class_id, subject_id) for class_id in shared
+    )

@@ -1,0 +1,63 @@
+.section-picker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+
+.section-picker legend {
+  padding: 0 4px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.section-picker[aria-invalid="true"] {
+  border-color: #c0392b;
+}
+
+.section-picker-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+
+.section-picker-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.section-picker-option.disabled {
+  color: var(--color-muted);
+  cursor: not-allowed;
+}
+
+.section-picker-all {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-brand-dark, inherit);
+  font: inherit;
+  font-size: 0.875rem;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.section-picker-empty,
+.section-picker-error {
+  margin: 0;
+  font-size: 0.875rem;
+}
+
+.section-picker-empty {
+  color: var(--color-muted);
+}
+
+.section-picker-error {
+  color: #c0392b;
+}
