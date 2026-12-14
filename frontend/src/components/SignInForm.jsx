@@ -3,10 +3,20 @@ import signinImage from "../../assets/images/signin-bg.jpg";
 import {
   auth,
   getIdTokenResult,
+  GoogleAuthProvider,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
 } from "../services/firebase.js";
+import { authenticatedFetch } from "../services/api.js";
 import "./SignInForm.css";
+
+// School email domain allowed to use "Sign in with Google", e.g. ama.edu.ph.
+// Leave VITE_GOOGLE_LOGIN_DOMAIN unset to hide the button.
+function googleLoginDomain() {
+  return (import.meta.env.VITE_GOOGLE_LOGIN_DOMAIN || "").trim().replace(/^@/, "").toLowerCase();
+}
 
 const routeByRole = {
   admin: "/admin/dashboard",
@@ -63,6 +73,9 @@ export default function SignInForm() {
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
+  const googleDomain = googleLoginDomain();
+  const isBusy = isSubmitting || isResetting || isGoogleSigningIn;
 
   function getAuthErrorMessage(error) {
     if (error.code === "auth/invalid-credential") {
@@ -112,6 +125,55 @@ export default function SignInForm() {
       setMessage(getAuthErrorMessage(error));
     } finally {
       setIsSubmitting(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setMessage("");
+    setIsGoogleSigningIn(true);
+    let user = null;
+    try {
+      const provider = new GoogleAuthProvider();
+      // "hd" makes Google suggest school accounts; the backend enforces it.
+      provider.setCustomParameters({ hd: googleDomain, prompt: "select_account" });
+      ({ user } = await signInWithPopup(auth, provider));
+      const email = (user.email || "").toLowerCase();
+      const inSchoolDomain = user.emailVerified && email.endsWith(`@${googleDomain}`);
+      const tokenResult = await getIdTokenResult(user, true);
+      const destination = inSchoolDomain ? routeByRole[tokenResult.claims.role] : null;
+      if (destination) {
+        window.location.assign(destination);
+        return;
+      }
+
+      // Not a school account, or an email the school never registered:
+      // remove the account Google sign-in may have just created, then sign out.
+      try {
+        await authenticatedFetch(user, "/api/auth/google/unregistered", { method: "POST" });
+      } catch (cleanupError) {
+        console.error("Could not discard unregistered Google account:", cleanupError);
+      }
+      await signOut(auth);
+      setMessage(
+        inSchoolDomain
+          ? "This Google account is not registered in AMA LMS. Please contact your administrator."
+          : `Use your @${googleDomain} school account to sign in with Google.`,
+      );
+    } catch (error) {
+      if (
+        error.code === "auth/popup-closed-by-user" ||
+        error.code === "auth/cancelled-popup-request"
+      ) {
+        return;
+      }
+      if (error.code === "auth/account-exists-with-different-credential") {
+        setMessage("Sign in with your email and password first, then try Google again.");
+        return;
+      }
+      if (user) await signOut(auth).catch(() => {});
+      setMessage(getAuthErrorMessage(error));
+    } finally {
+      setIsGoogleSigningIn(false);
     }
   }
 
@@ -189,16 +251,36 @@ export default function SignInForm() {
           <button
             type="submit"
             id="signin-button"
-            disabled={isSubmitting || isResetting}
+            disabled={isBusy}
           >
             {isSubmitting ? "Signing in..." : "Sign In"}
           </button>
+
+          {/*
+            Google sign-in (#22) is turned off for now, until the school domain
+            and the Firebase Google provider are set up. To turn it back on,
+            uncomment this block and set VITE_GOOGLE_LOGIN_DOMAIN (frontend) and
+            ALLOWED_GOOGLE_DOMAINS (backend), e.g. ama.edu.ph.
+
+          {googleDomain && (
+            <button
+              type="button"
+              className="google-signin-button"
+              onClick={handleGoogleSignIn}
+              disabled={isBusy}
+            >
+              {isGoogleSigningIn
+                ? "Signing in with Google..."
+                : `Sign in with Google (@${googleDomain})`}
+            </button>
+          )}
+          */}
 
           <button
             type="button"
             className="forgot-password-button"
             onClick={handlePasswordReset}
-            disabled={isSubmitting || isResetting}
+            disabled={isBusy}
           >
             {isResetting ? "Sending reset link..." : "Forgot password?"}
           </button>

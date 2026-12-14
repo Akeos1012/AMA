@@ -5,10 +5,16 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
+import os
+
 import firebase_admin
 from firebase_admin import auth as firebase_auth
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlmodel import Session
+
+from app.db.models import User
+from app.db.session import get_session
 
 router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth")
@@ -119,9 +125,56 @@ def _authorization_header_diagnostics(
     }
 
 
+def allowed_google_domains() -> set[str]:
+    """Email domains allowed to sign in with Google, from ALLOWED_GOOGLE_DOMAINS
+    (comma-separated, e.g. "ama.edu.ph"). Empty means Google sign-in is off."""
+    raw = os.getenv("ALLOWED_GOOGLE_DOMAINS", "")
+    return {
+        domain.strip().lower().lstrip("@")
+        for domain in raw.split(",")
+        if domain.strip()
+    }
+
+
+def _is_google_sign_in(decoded_token: dict[str, Any]) -> bool:
+    firebase_claims = decoded_token.get("firebase")
+    return (
+        isinstance(firebase_claims, dict)
+        and firebase_claims.get("sign_in_provider") == "google.com"
+    )
+
+
+def google_sign_in_allowed(decoded_token: dict[str, Any]) -> bool:
+    email = decoded_token.get("email")
+    if not isinstance(email, str) or "@" not in email:
+        return False
+    if decoded_token.get("email_verified") is not True:
+        return False
+    return email.rsplit("@", 1)[1].lower() in allowed_google_domains()
+
+
 def verify_firebase_token(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     request: Request = None,
+) -> dict[str, Any]:
+    decoded_token = _decode_firebase_token(credentials, request)
+    # Google sign-in is only for verified emails of the school's domain.
+    if _is_google_sign_in(decoded_token) and not google_sign_in_allowed(decoded_token):
+        _log_auth_event(
+            _request_context(request),
+            "authorization_denied_google_domain",
+            {"uid": decoded_token.get("uid")},
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Google sign-in is only available for school email accounts.",
+        )
+    return decoded_token
+
+
+def _decode_firebase_token(
+    credentials: HTTPAuthorizationCredentials | None,
+    request: Request | None,
 ) -> dict[str, Any]:
     context = _request_context(request)
     header_diagnostics = _authorization_header_diagnostics(request, credentials)
@@ -237,6 +290,35 @@ def require_role(required_role: str) -> Callable[..., dict[str, Any]]:
     return verify_role
 
 require_admin = require_role("admin")
+
+
+@router.post("/auth/google/unregistered")
+def discard_unregistered_google_account(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    request: Request = None,
+    session: Session = Depends(get_session),
+) -> dict[str, bool]:
+    """Delete the Firebase user that a Google sign-in just created for an email
+    the school never registered. Only touches users that sign in with Google
+    alone, carry no role, and have no LMS profile."""
+    decoded_token = _decode_firebase_token(credentials, request)
+    if not _is_google_sign_in(decoded_token):
+        raise HTTPException(status_code=400, detail="Not a Google sign-in.")
+    uid = decoded_token["uid"]
+    if decoded_token.get("role") or session.get(User, uid) is not None:
+        return {"deleted": False}
+
+    account = firebase_auth.get_user(uid)
+    providers = {info.provider_id for info in account.provider_data}
+    if account.custom_claims or providers != {"google.com"}:
+        return {"deleted": False}
+    firebase_auth.delete_user(uid)
+    _log_auth_event(
+        _request_context(request),
+        "unregistered_google_account_deleted",
+        {"uid": uid},
+    )
+    return {"deleted": True}
 
 
 @router.get("/auth/me")

@@ -18,6 +18,7 @@ from app.api.admin_subjects import router as admin_subjects_router
 from app.api.admin_classes import router as admin_classes_router
 from app.api.admin_classes import teacher_router as teacher_classes_router
 from app.api.lessons import router as lessons_router
+from app.api.teacher_portal import router as teacher_portal_router
 from app.api.quizzes import router as quizzes_router
 from app.api.realtime_websocket import router as realtime_websocket_router
 from app.services.student_quiz_service import run_expiry_sweep
@@ -149,3 +150,4 @@ app.include_router(teacher_classes_router, prefix="/api")
 app.include_router(lessons_router, prefix="/api")
 app.include_router(quizzes_router, prefix="/api")
 app.include_router(realtime_websocket_router, prefix="/api")
+app.include_router(teacher_portal_router, prefix="/api")

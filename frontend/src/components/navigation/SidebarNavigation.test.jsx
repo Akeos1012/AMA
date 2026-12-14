@@ -25,9 +25,15 @@ const expectedNavigation = [
     items: [
       ["Dashboard", "/teacher/dashboard"],
       ["My Classes", "/teacher/classes"],
+      ["Advisory Class", "/teacher/advisory"],
       ["Lessons", "/teacher/lessons"],
       ["Quizzes", "/teacher/quizzes"],
+      ["Calendar", "/teacher/calendar"],
+      ["HRIS", "/teacher/attendance"],
+      ["Faculty Load", "/teacher/faculty-load"],
       ["Reports", "/teacher/reports"],
+      ["Faculty Profile", "/teacher/profile"],
+      ["Password", "/teacher/password"],
     ],
   },
   {
@@ -37,6 +43,7 @@ const expectedNavigation = [
       ["Dashboard", "/student/dashboard"],
       ["Lessons", "/student/lessons"],
       ["Quizzes", "/student/quizzes"],
+      ["Calendar", "/student/calendar"],
       ["Results", "/student/results"],
     ],
   },

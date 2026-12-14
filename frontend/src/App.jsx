@@ -15,10 +15,17 @@ const routes = {
   "/teacher/lessons": lazy(() => import("./pages/teacher/Lessons.jsx")),
   "/teacher/quizzes": lazy(() => import("./pages/teacher/Quizzes.jsx")),
   "/teacher/reports": lazy(() => import("./pages/teacher/Section.jsx")),
+  "/teacher/advisory": lazy(() => import("./pages/teacher/AdvisoryClass.jsx")),
+  "/teacher/calendar": lazy(() => import("./pages/teacher/Calendar.jsx")),
+  "/teacher/attendance": lazy(() => import("./pages/teacher/Attendance.jsx")),
+  "/teacher/faculty-load": lazy(() => import("./pages/teacher/FacultyLoad.jsx")),
+  "/teacher/profile": lazy(() => import("./pages/teacher/FacultyProfile.jsx")),
+  "/teacher/password": lazy(() => import("./pages/teacher/Password.jsx")),
   "/student/dashboard": lazy(() => import("./pages/student/Dashboard.jsx")),
   "/student/lessons": lazy(() => import("./pages/student/StudentLessons.jsx")),
   "/student/quizzes": lazy(() => import("./pages/student/Section.jsx")),
   "/student/results": lazy(() => import("./pages/student/Section.jsx")),
+  "/student/calendar": lazy(() => import("./pages/student/Calendar.jsx")),
 };
 
 //import as any sana 

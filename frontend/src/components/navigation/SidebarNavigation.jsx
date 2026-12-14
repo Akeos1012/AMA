@@ -56,6 +56,36 @@ const iconPaths = {
       <path d="M6 13v-3M10 13V6M14 13V8" />
     </>
   ),
+  calendar: (
+    <>
+      <rect x="3" y="4.5" width="14" height="12.5" rx="1.5" />
+      <path d="M3 8.5h14M7 3v3M13 3v3" />
+    </>
+  ),
+  "check-circle": (
+    <>
+      <circle cx="10" cy="10" r="7" />
+      <path d="m7 10 2 2 4-4" />
+    </>
+  ),
+  briefcase: (
+    <>
+      <rect x="3" y="6.5" width="14" height="10" rx="1.5" />
+      <path d="M7.5 6.5V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 12.5 5v1.5M3 11h14" />
+    </>
+  ),
+  flag: (
+    <>
+      <path d="M5 17V3.5" />
+      <path d="M5 4h9l-2 3.5 2 3.5H5" />
+    </>
+  ),
+  key: (
+    <>
+      <circle cx="7" cy="12" r="3.5" />
+      <path d="m9.5 9.5 7-7M14 5l2 2M12 7l1.5 1.5" />
+    </>
+  ),
 };
 
 function NavigationIcon({ name }) {

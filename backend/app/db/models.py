@@ -13,7 +13,7 @@ Design notes:
   constraints on the owning tables instead of being kept as separate tables.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import Index, text
@@ -135,6 +135,32 @@ class ClassMembership(SQLModel, table=True):
     class_id: str = Field(foreign_key="classes.id", index=True)
     student_uid: str = Field(foreign_key="users.uid", index=True)
     status: str = Field(default="active")
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# attendance_records
+# ---------------------------------------------------------------------------
+# One row per student, per class + subject, per school day, written by the
+# teacher who teaches that subject in that class.
+class AttendanceRecord(SQLModel, table=True):
+    __tablename__ = "attendance_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "class_id", "subject_id", "attendance_date", "student_uid",
+            name="uq_attendance_class_subject_date_student",
+        ),
+    )
+
+    id: str = Field(primary_key=True)
+    class_id: str = Field(foreign_key="classes.id", index=True)
+    subject_id: str = Field(foreign_key="subjects.id", index=True)
+    attendance_date: date = Field(index=True)
+    student_uid: str = Field(foreign_key="users.uid", index=True)
+    status: str  # "present" | "absent" | "late" | "excused"
+    remarks: str | None = None
+    recorded_by: str = Field(foreign_key="users.uid")
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime | None = None
 

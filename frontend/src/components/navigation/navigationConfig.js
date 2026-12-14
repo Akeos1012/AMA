@@ -10,14 +10,21 @@ const navigationConfig = {
   teacher: [
     { label: "Dashboard", route: "/teacher/dashboard", icon: "home" },
     { label: "My Classes", route: "/teacher/classes", icon: "users" },
+    { label: "Advisory Class", route: "/teacher/advisory", icon: "flag" },
     { label: "Lessons", route: "/teacher/lessons", icon: "book-open" },
     { label: "Quizzes", route: "/teacher/quizzes", icon: "clipboard-check" },
+    { label: "Calendar", route: "/teacher/calendar", icon: "calendar" },
+    { label: "HRIS", route: "/teacher/attendance", icon: "check-circle" },
+    { label: "Faculty Load", route: "/teacher/faculty-load", icon: "briefcase" },
     { label: "Reports", route: "/teacher/reports", icon: "chart" },
+    { label: "Faculty Profile", route: "/teacher/profile", icon: "person" },
+    { label: "Password", route: "/teacher/password", icon: "key" },
   ],
   student: [
     { label: "Dashboard", route: "/student/dashboard", icon: "home" },
     { label: "Lessons", route: "/student/lessons", icon: "book-open" },
     { label: "Quizzes", route: "/student/quizzes", icon: "clipboard-check" },
+    { label: "Calendar", route: "/student/calendar", icon: "calendar" },
     { label: "Results", route: "/student/results", icon: "chart" },
   ],
 };

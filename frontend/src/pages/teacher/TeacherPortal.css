@@ -1,0 +1,153 @@
+/* Shared styles for the teacher portal pages added in Batch 2. */
+.teacher-portal-panel {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  background: var(--color-white);
+}
+
+.teacher-portal-panel h3,
+.teacher-portal-panel h4 {
+  margin: 0;
+}
+
+.teacher-portal-muted {
+  margin: 0;
+  color: var(--color-muted);
+}
+
+.teacher-portal-notice {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+
+.teacher-portal-notice.error {
+  background: #fdecea;
+  color: #8a1c12;
+}
+
+.teacher-portal-notice.success {
+  background: #e8f5ec;
+  color: #1d5e33;
+}
+
+.teacher-portal-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+
+.teacher-portal-field {
+  display: grid;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.teacher-portal-field input,
+.teacher-portal-field select {
+  min-width: 180px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+  font-weight: 400;
+}
+
+.teacher-portal-table-wrap {
+  overflow-x: auto;
+}
+
+.teacher-portal-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.teacher-portal-table th,
+.teacher-portal-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.teacher-portal-table th {
+  color: var(--color-muted);
+  font-size: 0.85rem;
+}
+
+.teacher-portal-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.teacher-portal-stat {
+  display: grid;
+  gap: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+
+.teacher-portal-stat span {
+  color: var(--color-muted);
+  font-size: 0.85rem;
+}
+
+.teacher-portal-stat strong {
+  font-size: 1.4rem;
+}
+
+.attendance-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.attendance-choices label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.attendance-remarks {
+  width: 100%;
+  min-width: 140px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.teacher-portal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profile-grid {
+  display: grid;
+  grid-template-columns: minmax(140px, max-content) 1fr;
+  gap: 10px 20px;
+  margin: 0;
+}
+
+.profile-grid dt {
+  color: var(--color-muted);
+}
+
+.profile-grid dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.password-form {
+  display: grid;
+  gap: 12px;
+  max-width: 420px;
+}

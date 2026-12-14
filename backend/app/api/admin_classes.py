@@ -200,11 +200,58 @@ def active_membership_count(session: Session, class_id: str) -> int:
     return session.exec(statement).one()
 
 
+def validate_teacher_availability(
+    session: Session,
+    class_id: str | None,
+    school_year: str,
+    schedule: list[dict[str, Any]],
+) -> None:
+    """A teacher cannot be scheduled in two active classes of the same school
+    year at overlapping times (#21)."""
+    teacher_uids = {entry["teacher_uid"] for entry in schedule}
+    if not teacher_uids:
+        return
+    others = session.exec(
+        select(Class)
+        .where(Class.school_year == school_year)
+        .where(Class.status == "active")
+    ).all()
+    for other in others:
+        if other.id == class_id:
+            continue
+        for existing in other.schedule or []:
+            if not isinstance(existing, dict) or existing.get("teacher_uid") not in teacher_uids:
+                continue
+            for entry in schedule:
+                if (
+                    entry["teacher_uid"] == existing.get("teacher_uid")
+                    and entry["day"] == existing.get("day")
+                    and entry["start_time"] < existing.get("end_time", "")
+                    and entry["end_time"] > existing.get("start_time", "")
+                ):
+                    teacher = session.get(User, entry["teacher_uid"])
+                    teacher_name = (
+                        (teacher.name or teacher.display_name) if teacher else None
+                    ) or "This teacher"
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"{teacher_name} is already scheduled in "
+                            f"{other.grade_level} - {other.section} on "
+                            f"{existing.get('day')} {existing.get('start_time')}"
+                            f"-{existing.get('end_time')}."
+                        ),
+                    )
+
+
 def validate_class_schedule(
     session: Session,
     status_value: str,
     grade_level: str,
     schedule: list[dict[str, Any]],
+    *,
+    class_id: str | None = None,
+    school_year: str | None = None,
 ) -> None:
     if schedule and status_value != "active":
         raise HTTPException(
@@ -246,6 +293,9 @@ def validate_class_schedule(
         validate_account(session, entry["teacher_uid"], "teacher")
         validate_teacher_subject(subject, entry["teacher_uid"])
         validate_subject_class(subject, grade_level)
+
+    if school_year is not None and status_value == "active":
+        validate_teacher_availability(session, class_id, school_year, schedule)
 
 
 # ---------------------------------------------------------------------------
@@ -399,9 +449,16 @@ def list_teacher_classes(
                 "status": class_data.status,
                 "lead_teacher_uid": class_data.lead_teacher_uid,
                 "is_adviser": class_data.lead_teacher_uid == teacher_uid,
+                "school_year": class_data.school_year,
                 "student_count": len(active_student_uids),
                 "students": students,
                 "assigned_subjects": subject_entries,
+                # Only this teacher's own time slots (for Faculty Load).
+                "schedule": [
+                    entry
+                    for entry in (class_data.schedule or [])
+                    if isinstance(entry, dict) and entry.get("teacher_uid") == teacher_uid
+                ],
             }
         )
 
@@ -439,7 +496,13 @@ def create_class(
         validate_account(session, data.lead_teacher_uid, "teacher")
 
     schedule = [entry.model_dump() for entry in data.schedule]
-    validate_class_schedule(session, data.status, data.grade_level, schedule)
+    validate_class_schedule(
+        session,
+        data.status,
+        data.grade_level,
+        schedule,
+        school_year=data.school_year,
+    )
 
     now = datetime.now(timezone.utc)
     record = Class(
@@ -511,7 +574,14 @@ def update_class(
             f"{changes.get('section', record.section)}"
         )
 
-    if "schedule" in changes or "grade_level" in changes:
+    # Re-check the schedule whenever it could create a teacher double-booking:
+    # a new schedule, grade, school year, or reactivating the class.
+    if (
+        "schedule" in changes
+        or "grade_level" in changes
+        or "school_year" in changes
+        or (changes.get("status") == "active" and record.status != "active")
+    ):
         schedule = changes.get(
             "schedule",
             [entry if isinstance(entry, dict) else entry.model_dump() for entry in record.schedule],
@@ -525,6 +595,8 @@ def update_class(
             changes.get("status", record.status),
             changes.get("grade_level", record.grade_level),
             schedule,
+            class_id=record.id,
+            school_year=changes.get("school_year", record.school_year),
         )
         if "schedule" in changes:
             changes["schedule"] = schedule

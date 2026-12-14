@@ -218,3 +218,35 @@
     justify-content: flex-start;
   }
 }
+
+/* "View student list" button and modal (#25) */
+.teacher-class-students-button {
+  justify-self: start;
+  margin-top: 4px;
+}
+
+.class-students-modal {
+  max-height: 85vh;
+  overflow-y: auto;
+}
+
+.class-students-search {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+  font-weight: 600;
+}
+
+.class-students-search input {
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.class-students-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 28px;
+}

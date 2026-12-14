@@ -215,3 +215,27 @@
     max-width: none;
   }
 }
+
+/* "Sign in with Google" for school accounts (#22) */
+.google-signin-button {
+  width: 100%;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 6px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.2s ease;
+}
+
+.google-signin-button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.google-signin-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}

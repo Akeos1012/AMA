@@ -17,6 +17,8 @@ import logging
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from firebase_admin import auth as firebase_auth
+
+from app.api.auth import _is_google_sign_in, google_sign_in_allowed
 from sqlmodel import Session, select
 
 from app.db.models import RealtimeQuizParticipant, RealtimeQuizResponse, RealtimeQuizSession
@@ -68,6 +70,9 @@ async def realtime_session_websocket(websocket: WebSocket, session_id: str):
         )
         uid = decoded_token.get("uid")
         role = decoded_token.get("role")
+        if _is_google_sign_in(decoded_token) and not google_sign_in_allowed(decoded_token):
+            await websocket.close(code=1008, reason="Authentication required.")
+            return
         if not isinstance(uid, str) or role not in {"teacher", "student"}:
             await websocket.close(code=1008, reason="Authentication required.")
             return

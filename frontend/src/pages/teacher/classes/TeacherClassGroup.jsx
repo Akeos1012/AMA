@@ -1,6 +1,10 @@
-import React from "react";
+import React, { useCallback, useState } from "react";
+import ClassStudentsModal from "./ClassStudentsModal.jsx";
 
 export default function TeacherClassGroup({ title, classGroup, isAdvisory }) {
+  const [studentsClass, setStudentsClass] = useState(null);
+  const closeStudents = useCallback(() => setStudentsClass(null), []);
+
   function renderClassCard(schoolClass, isAdvisory) {
     return (
       <article
@@ -84,6 +88,14 @@ export default function TeacherClassGroup({ title, classGroup, isAdvisory }) {
               )}
             </div>
           )}
+
+        <button
+          type="button"
+          className="secondary-button teacher-class-students-button"
+          onClick={() => setStudentsClass(schoolClass)}
+        >
+          View student list
+        </button>
       </article>
     );
   }
@@ -113,5 +125,12 @@ export default function TeacherClassGroup({ title, classGroup, isAdvisory }) {
     );
   }
 
-  return renderClassGroup(title, classGroup, isAdvisory);
+  return (
+    <>
+      {renderClassGroup(title, classGroup, isAdvisory)}
+      {studentsClass && (
+        <ClassStudentsModal schoolClass={studentsClass} onClose={closeStudents} />
+      )}
+    </>
+  );
 }

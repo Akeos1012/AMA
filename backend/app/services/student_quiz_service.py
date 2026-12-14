@@ -31,6 +31,7 @@ from app.services.lesson_access_service import (
     require_active_subject,
 )
 from app.services.lesson_service import aware_datetime
+from app.services.worker_backoff import FailureBackoff
 from app.validation.lesson_validation import validate_document_id
 
 EXPIRY_BATCH_SIZE = 100
@@ -651,24 +652,46 @@ def finalize_expired_attempt(session: Session, attempt_id: str) -> bool:
     return True
 
 
+# Attempts that failed to finalize are retried with a growing delay
+# (30 s, 1 min, 2 min ... up to 1 h) instead of on every 15 s sweep.
+expiry_backoff = FailureBackoff()
+
+
 def run_expiry_sweep(session: Session, batch_size: int = EXPIRY_BATCH_SIZE) -> int:
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("Expiry sweep batch size must be a positive integer.")
-    expired_attempts = session.exec(
+    statement = (
         select(QuizAttemptDraft)
         .where(QuizAttemptDraft.status == "in_progress")
         .where(QuizAttemptDraft.deadline_at <= utc_now())
+        .order_by(QuizAttemptDraft.deadline_at)
         .limit(batch_size)
-    ).all()
+    )
+    blocked = expiry_backoff.blocked_keys()
+    if blocked:
+        statement = statement.where(QuizAttemptDraft.id.notin_(blocked))
+    expired_attempts = session.exec(statement).all()
     finalized = 0
     for draft in expired_attempts:
+        attempt_id = draft.id
         try:
-            if finalize_expired_attempt(session, draft.id):
+            if finalize_expired_attempt(session, attempt_id):
                 finalized += 1
+            expiry_backoff.record_success(attempt_id)
         except Exception:
             session.rollback()
-            logger.exception(
-                "Failed to finalize expired quiz attempt %s",
-                draft.id,
-            )
+            count, delay = expiry_backoff.record_failure(attempt_id)
+            if count == 1:
+                logger.exception(
+                    "Failed to finalize expired quiz attempt %s; retrying in %ds.",
+                    attempt_id,
+                    delay,
+                )
+            else:
+                logger.warning(
+                    "Expired quiz attempt %s failed again (%d failures); retrying in %ds.",
+                    attempt_id,
+                    count,
+                    delay,
+                )
     return finalized

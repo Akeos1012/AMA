@@ -37,6 +37,7 @@ from app.services.student_quiz_service import (
     utc_now,
 )
 from app.validation.lesson_validation import validate_document_id
+from app.services.worker_backoff import FailureBackoff
 
 ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 WAITING_SESSION_TIMEOUT = timedelta(minutes=30)
@@ -960,64 +961,94 @@ def expire_waiting_realtime_session(session: Session, session_id: str, now: date
     return True
 
 
+# Sessions that keep failing to expire/advance are retried with a growing
+# delay instead of on every 1 s sweep.
+realtime_backoff = FailureBackoff(base_delay=10.0, max_delay=600.0)
+
+
+def _record_realtime_failure(session_id: str, action: str, exc: Exception | None) -> None:
+    count, delay = realtime_backoff.record_failure(session_id)
+    if count == 1 and exc is not None:
+        logger.exception(
+            "Failed to %s realtime quiz session %s; retrying in %ds.",
+            action,
+            session_id,
+            delay,
+        )
+    else:
+        logger.warning(
+            "Realtime quiz session %s failed to %s (%d failures%s); retrying in %ds.",
+            session_id,
+            action,
+            count,
+            f", HTTP {exc.status_code}" if isinstance(exc, HTTPException) else "",
+            delay,
+        )
+
+
 def run_realtime_expiry_sweep(session: Session, batch_size: int = 100) -> int:
     now = utc_now()
-    waiting_candidates = session.exec(
+    blocked = realtime_backoff.blocked_keys()
+    waiting_statement = (
         select(RealtimeQuizSession)
         .where(RealtimeQuizSession.status == "waiting")
         .where(RealtimeQuizSession.waiting_expires_at <= now)
+        .order_by(RealtimeQuizSession.waiting_expires_at)
         .limit(batch_size)
-    ).all()
+    )
+    if blocked:
+        waiting_statement = waiting_statement.where(
+            RealtimeQuizSession.id.notin_(blocked)
+        )
+    waiting_candidates = session.exec(waiting_statement).all()
     changed = 0
     for candidate in waiting_candidates:
+        session_id = candidate.id
         try:
-            if expire_waiting_realtime_session(session, candidate.id, now):
+            if expire_waiting_realtime_session(session, session_id, now):
                 changed += 1
+            realtime_backoff.record_success(session_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_409_CONFLICT:
+                realtime_backoff.record_success(session_id)
                 continue
-            logger.warning(
-                "Skipping expired waiting realtime quiz session %s due to HTTP status %s.",
-                candidate.id,
-                exc.status_code,
-            )
-        except Exception:
+            _record_realtime_failure(session_id, "expire", exc)
+        except Exception as exc:
             session.rollback()
-            logger.exception(
-                "Failed to expire waiting realtime quiz session %s.",
-                candidate.id,
-            )
+            _record_realtime_failure(session_id, "expire", exc)
 
-    candidates = session.exec(
+    active_statement = (
         select(RealtimeQuizSession)
         .where(RealtimeQuizSession.status == "active")
         .where(RealtimeQuizSession.question_deadline <= now)
         .where(RealtimeQuizSession.auto_advance == True)  # noqa: E712
+        .order_by(RealtimeQuizSession.question_deadline)
         .limit(batch_size)
-    ).all()
+    )
+    if blocked:
+        active_statement = active_statement.where(
+            RealtimeQuizSession.id.notin_(blocked)
+        )
+    candidates = session.exec(active_statement).all()
     for candidate in candidates:
+        session_id = candidate.id
         try:
             current_question_index = candidate.current_question_index
             result = advance_realtime_session(
                 session,
-                candidate.id,
+                session_id,
                 candidate.teacher_uid,
                 automatic=True,
             )
             if result.current_question_index != current_question_index:
                 changed += 1
+            realtime_backoff.record_success(session_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_409_CONFLICT:
+                realtime_backoff.record_success(session_id)
                 continue
-            logger.warning(
-                "Skipping expired realtime quiz session %s due to HTTP status %s.",
-                candidate.id,
-                exc.status_code,
-            )
-        except Exception:
+            _record_realtime_failure(session_id, "advance", exc)
+        except Exception as exc:
             session.rollback()
-            logger.exception(
-                "Failed to advance expired realtime quiz session %s.",
-                candidate.id,
-            )
+            _record_realtime_failure(session_id, "advance", exc)
     return changed
