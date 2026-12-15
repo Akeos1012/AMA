@@ -31,6 +31,7 @@ from app.services.lesson_access_service import (
     require_active_subject,
 )
 from app.services.lesson_service import aware_datetime
+from app.services.quiz_scoring import question_points
 from app.services.worker_backoff import FailureBackoff
 from app.validation.lesson_validation import validate_document_id
 
@@ -117,6 +118,36 @@ def _quiz_audience_class_ids(session: Session, quiz_data: dict[str, Any]) -> set
     return {primary} if isinstance(primary, str) and primary else set()
 
 
+def _is_latest_checkpoint_version(
+    session: Session, quiz_data: dict[str, Any], class_id: str
+) -> bool:
+    module_id = quiz_data.get("source_module_id")
+    if not isinstance(module_id, str) or not module_id:
+        return True
+    newest = session.exec(
+        select(func.max(Quiz.formative_version))
+        .select_from(Quiz)
+        .join(QuizSection, QuizSection.quiz_id == Quiz.id)
+        .where(Quiz.assessment_kind == "module_checkpoint")
+        .where(Quiz.source_module_id == module_id)
+        .where(Quiz.status == "published")
+        .where(QuizSection.class_id == class_id)
+    ).one()
+    return newest is None or quiz_data.get("formative_version", 1) >= newest
+
+
+def _has_in_progress_attempt(session: Session, quiz_id: Any, student_uid: str) -> bool:
+    if not isinstance(quiz_id, str):
+        return False
+    return session.exec(
+        select(QuizAttemptDraft.id)
+        .where(QuizAttemptDraft.quiz_id == quiz_id)
+        .where(QuizAttemptDraft.student_uid == student_uid)
+        .where(QuizAttemptDraft.status == "in_progress")
+        .limit(1)
+    ).first() is not None
+
+
 def _student_can_access_quiz(
     session: Session,
     student_uid: str,
@@ -148,6 +179,21 @@ def _student_can_access_quiz(
         if lesson is not None and lesson.module_id is not None:
             candidates &= module_audience_class_ids(session, lesson.module_id)
 
+    # Only the newest published checkpoint version of a module is open in
+    # each section (the list already hides older ones). A student who
+    # started an older version before the new one appeared may finish it.
+    if (
+        require_published
+        and candidates
+        and quiz_data.get("assessment_kind") == "module_checkpoint"
+        and not _has_in_progress_attempt(session, quiz_data.get("id"), student_uid)
+    ):
+        candidates = {
+            class_id
+            for class_id in candidates
+            if _is_latest_checkpoint_version(session, quiz_data, class_id)
+        }
+
     if not candidates:
         return False
     if require_active_subject(session, subject_id) is None:
@@ -164,6 +210,10 @@ def _student_question(question: dict[str, Any], question_index: int) -> dict[str
         "type": question_type,
         "prompt": question.get("prompt"),
     }
+    try:
+        safe_question["points"] = question_points(question)
+    except ValueError:
+        raise HTTPException(status_code=500, detail="Stored quiz data is invalid.") from None
     if question_type == "multiple_choice":
         safe_question["options"] = question.get("options")
     return safe_question
@@ -260,6 +310,9 @@ def student_quiz_response(
         "id": quiz_id,
         "lesson_id": data.get("lesson_id"),
         "subject_id": data.get("subject_id"),
+        "assessment_kind": data.get("assessment_kind", "official"),
+        "source_module_id": data.get("source_module_id"),
+        "formative_version": data.get("formative_version", 1),
         "title": data.get("published_title") or data.get("title"),
         "description": data.get("published_description", data.get("description")),
         "student_instructions": data.get("student_instructions"),
@@ -303,9 +356,29 @@ def list_student_quizzes(
     active_class_ids = _active_student_class_ids(session, student_uid)
     current_time = utc_now()
     quizzes = session.exec(select(Quiz).where(Quiz.status == "published")).all()
+    latest_checkpoint_versions: dict[tuple[str, str], int] = {}
+    for quiz in quizzes:
+        if quiz.assessment_kind == "module_checkpoint" and quiz.source_module_id:
+            for class_id in _quiz_audience_class_ids(
+                session, quiz.model_dump()
+            ):
+                key = (quiz.source_module_id, class_id)
+                latest_checkpoint_versions[key] = max(
+                    latest_checkpoint_versions.get(key, 0),
+                    quiz.formative_version,
+                )
     responses: list[StudentQuizListResponse] = []
     for quiz in quizzes:
         data = quiz.model_dump()
+        if data.get("assessment_kind") == "module_checkpoint":
+            module_id = data.get("source_module_id")
+            current_class_ids = _quiz_audience_class_ids(session, data) & active_class_ids
+            if not any(
+                data.get("formative_version")
+                == latest_checkpoint_versions.get((module_id, class_id))
+                for class_id in current_class_ids
+            ):
+                continue
         if not _student_can_access_quiz(
             session, student_uid, data, active_class_ids=active_class_ids
         ):
@@ -314,16 +387,26 @@ def list_student_quizzes(
         attempts_used = _attempt_count(session, quiz.id, student_uid)
         active_draft = _active_draft(session, quiz.id, student_uid)
         has_active_attempt = active_draft is not None
+        unlimited_attempts = data.get("assessment_kind") == "lesson_practice"
         max_attempts = data.get("max_attempts", 1)
-        attempts_remaining = max(0, max_attempts - attempts_used)
+        attempts_remaining = (
+            1 if unlimited_attempts else max(0, max_attempts - attempts_used)
+        )
         status_value = _availability_status(
             data,
             current_time,
-            answered=attempts_remaining == 0 and not has_active_attempt,
+            answered=(
+                not unlimited_attempts
+                and attempts_remaining == 0
+                and not has_active_attempt
+            ),
         )
         response_data = {
             "id": quiz.id,
             "title": data.get("published_title") or data.get("title"),
+            "assessment_kind": data.get("assessment_kind", "official"),
+            "source_module_id": data.get("source_module_id"),
+            "formative_version": data.get("formative_version", 1),
             "description": data.get("published_description", data.get("description")),
             "student_instructions": data.get("student_instructions"),
             "time_limit_minutes": data.get("time_limit_minutes"),
@@ -343,6 +426,7 @@ def list_student_quizzes(
             "status": status_value,
             "attempts_used": attempts_used,
             "attempts_remaining": attempts_remaining,
+            "unlimited_attempts": unlimited_attempts,
             "has_in_progress_attempt": has_active_attempt,
             "results_released": data.get("results_released", False) is True,
         }
@@ -407,7 +491,10 @@ def _start_or_resume_attempt(
 
     attempt_count = _attempt_count(session, quiz_id, student_uid)
     max_attempts = quiz_data.get("max_attempts", 1)
-    if attempt_count >= max_attempts:
+    if (
+        quiz_data.get("assessment_kind") != "lesson_practice"
+        and attempt_count >= max_attempts
+    ):
         return None
 
     started_at = current_time
@@ -520,6 +607,7 @@ def submit_student_quiz(
             attempts_used = _attempt_count(session, quiz_id, student_uid)
             if (
                 _student_can_access_quiz(session, student_uid, quiz_data)
+                and quiz_data.get("assessment_kind") != "lesson_practice"
                 and attempts_used >= quiz_data.get("max_attempts", 1)
             ):
                 raise HTTPException(

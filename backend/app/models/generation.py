@@ -19,6 +19,7 @@ NonEmptyText = Annotated[
 QuestionType = Literal["multiple_choice", "true_false", "identification", "essay"]
 QuizDifficulty = Literal["easy", "medium", "hard"]
 QuizDeliveryMode = Literal["assignment", "realtime"]
+QuizAssessmentKind = Literal["official", "lesson_practice", "module_checkpoint"]
 QUESTION_TYPES: tuple[QuestionType, ...] = (
     "multiple_choice",
     "true_false",
@@ -34,6 +35,7 @@ class SourceEvidence(BaseModel):
 
     quote: NonEmptyText
     block_index: int | None = Field(default=None, ge=0)
+    source_lesson_id: NonEmptyText | None = None
     context: str | None = None
 
 
@@ -42,6 +44,7 @@ class MultipleChoiceQuestion(BaseModel):
 
     type: Literal["multiple_choice"] = "multiple_choice"
     prompt: NonEmptyText
+    points: int | None = Field(default=None, ge=1, le=1000)
     options: list[NonEmptyText] = Field(min_length=4, max_length=4)
     correct_answer: NonEmptyText
     explanation: NonEmptyText
@@ -68,6 +71,7 @@ class TrueFalseQuestion(BaseModel):
 
     type: Literal["true_false"] = "true_false"
     prompt: NonEmptyText
+    points: int | None = Field(default=None, ge=1, le=1000)
     correct_answer: bool
     explanation: NonEmptyText
     evidence: SourceEvidence
@@ -78,6 +82,7 @@ class IdentificationQuestion(BaseModel):
 
     type: Literal["identification"] = "identification"
     prompt: NonEmptyText
+    points: int | None = Field(default=None, ge=1, le=1000)
     correct_answer: NonEmptyText
     accepted_alternatives: list[NonEmptyText] = Field(default_factory=list)
     explanation: NonEmptyText
@@ -99,6 +104,7 @@ class EssayQuestion(BaseModel):
 
     type: Literal["essay"] = "essay"
     prompt: NonEmptyText
+    points: int | None = Field(default=None, ge=1, le=1000)
     rubric: list[NonEmptyText] = Field(min_length=1)
     sample_solution: NonEmptyText | None = None
     explanation: NonEmptyText
@@ -152,7 +158,22 @@ class GenerateQuizRequestBody(BaseModel):
     instructions: str | None = None
     difficulty: QuizDifficulty = "medium"
     draft_id: NonEmptyText | None = None
+    source_lesson_ids: list[NonEmptyText] | None = Field(
+        default=None, min_length=1, max_length=20
+    )
+    source_module_id: NonEmptyText | None = None
     max_attempts: int | None = Field(default=2, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def validate_sources(self) -> "GenerateQuizRequestBody":
+        if self.source_lesson_ids is not None:
+            if len(set(self.source_lesson_ids)) != len(self.source_lesson_ids):
+                raise ValueError("Source lesson IDs must not contain duplicates.")
+            if self.source_module_id is not None:
+                raise ValueError(
+                    "Choose either a source module or explicit source lessons."
+                )
+        return self
 
     @field_validator("question_counts")
     @classmethod
@@ -213,6 +234,24 @@ class QuizValidationReport(BaseModel):
     general_issues: list[ValidationIssue] = Field(default_factory=list)
 
 
+class QuestionRegenerateRequest(BaseModel):
+    """Ask the AI for one replacement question (plan §5.2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_type: QuestionType
+    # Prompts of the quiz's other questions, so the new one is different.
+    existing_prompts: list[str] = Field(default_factory=list, max_length=50)
+    instructions: str | None = Field(default=None, max_length=1000)
+
+
+class QuestionRegenerateResponse(BaseModel):
+    """The replacement is not saved; the teacher reviews it and saves the draft."""
+
+    question: GeneratedQuestion
+    question_index: int
+
+
 class GeneratedQuiz(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -227,10 +266,16 @@ class QuizDraft(BaseModel):
 
     id: NonEmptyText
     lesson_id: NonEmptyText
+    source_lesson_ids: list[NonEmptyText] = Field(
+        default_factory=list, max_length=20
+    )
+    source_module_id: NonEmptyText | None = None
     class_id: NonEmptyText
     subject_id: NonEmptyText
     teacher_id: NonEmptyText
     title: NonEmptyText
+    assessment_kind: QuizAssessmentKind = "official"
+    formative_version: int = Field(default=1, ge=1)
     description: str | None = None
     student_instructions: str | None = None
     delivery_mode: QuizDeliveryMode = "assignment"
@@ -315,6 +360,7 @@ class QuizDraftCreateRequest(BaseModel):
 
     lesson_id: NonEmptyText
     title: NonEmptyText
+    assessment_kind: Literal["official", "module_checkpoint"] = "official"
     description: str | None = None
     student_instructions: str | None = None
     delivery_mode: QuizDeliveryMode = "assignment"

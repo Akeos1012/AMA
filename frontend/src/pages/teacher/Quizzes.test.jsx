@@ -142,7 +142,13 @@ function configureRequests({
   drafts = [],
   draftList,
   lessonRecord = lesson,
+  lessons = [lessonRecord],
+  modules = [],
   generation = response(201, draft),
+  regenerate = response(200, {
+    question: draft.questions[0],
+    question_index: 0,
+  }),
   save = response(200, draft),
   createDraft = response(201, setupDraft),
   createRealtimeSession = response(201, {
@@ -188,7 +194,10 @@ function configureRequests({
   let savedPublishedQuizzes = [...published];
   mocks.authenticatedFetch.mockImplementation((_user, endpoint, options = {}) => {
     if (endpoint === "/api/lessons") {
-      return Promise.resolve(response(200, [lessonRecord]));
+      return Promise.resolve(response(200, lessons));
+    }
+    if (endpoint === "/api/modules") {
+      return Promise.resolve(response(200, modules));
     }
     if (endpoint === "/api/teacher/classes?include_students=false") {
       return Promise.resolve(response(200, classes));
@@ -255,6 +264,9 @@ function configureRequests({
     }
     if (endpoint.endsWith("/generate-quiz")) {
       return Promise.resolve(typeof generation === "function" ? generation() : generation);
+    }
+    if (options.method === "POST" && endpoint.endsWith("/regenerate")) {
+      return Promise.resolve(typeof regenerate === "function" ? regenerate() : regenerate);
     }
     if (options.method === "PATCH") {
       return Promise.resolve(typeof save === "function" ? save() : save);
@@ -1245,19 +1257,15 @@ describe("teacher quiz review", () => {
     );
   });
 
-  it("keeps the compact generation controls visible without question-count inputs", async () => {
+  it("shows lesson-based question-count defaults that teachers can edit", async () => {
     await setupQuiz();
     expect(screen.getByRole("combobox", { name: "Difficulty" })).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "Optional focus instructions" })).toBeTruthy();
     expect(screen.getByText("5 requested")).toBeTruthy();
-    for (const label of [
-      "Multiple-choice count",
-      "True/false count",
-      "Identification count",
-      "Essay count",
-    ]) {
-      expect(screen.queryByRole("spinbutton", { name: label })).toBeNull();
-    }
+    expect(screen.getByRole("spinbutton", { name: "Multiple-choice count" }).value).toBe("3");
+    expect(screen.getByRole("spinbutton", { name: "True/false count" }).value).toBe("1");
+    expect(screen.getByRole("spinbutton", { name: "Identification count" }).value).toBe("1");
+    expect(screen.getByRole("spinbutton", { name: "Essay count" }).value).toBe("0");
   });
 
   it("uses the authenticated teacher and the lesson generation endpoint", async () => {
@@ -1287,6 +1295,248 @@ describe("teacher quiz review", () => {
       draft_id: "quiz-1",
     });
     expect(user).toBeTruthy();
+  });
+
+  it("sends the teacher-selected question mix to the lesson generation endpoint", async () => {
+    const user = await setupQuiz();
+    const multipleChoice = screen.getByRole("spinbutton", {
+      name: "Multiple-choice count",
+    });
+    const trueFalse = screen.getByRole("spinbutton", { name: "True/false count" });
+    await user.clear(multipleChoice);
+    await user.type(multipleChoice, "2");
+    await user.clear(trueFalse);
+    await user.type(trueFalse, "2");
+    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+    await screen.findByRole("button", { name: "Continue to Quiz Records" });
+
+    const generationCall = mocks.authenticatedFetch.mock.calls.find((call) =>
+      call[1].endsWith("/generate-quiz"),
+    );
+    expect(JSON.parse(generationCall[2].body).question_counts).toEqual({
+      multiple_choice: 2,
+      true_false: 2,
+      identification: 1,
+      essay: 0,
+    });
+  });
+
+  it("shows grade level and objectives for every selected source lesson", async () => {
+    const primaryLesson = {
+      ...lesson,
+      learning_objectives: ["Explain how ATP stores usable energy."],
+    };
+    const additionalLesson = {
+      ...lesson,
+      id: "lesson-2",
+      title: "Cell Functions",
+      learning_objectives: ["Compare the roles of ATP and ADP."],
+    };
+    configureRequests({
+      lessonRecord: primaryLesson,
+      lessons: [primaryLesson, additionalLesson],
+    });
+    const user = await setupQuiz();
+
+    await user.click(
+      screen.getByRole("radio", { name: "This lesson plus selected lessons" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: /Cell Functions/ }),
+    );
+
+    expect(screen.getByText("Grade 1 — Section A")).toBeTruthy();
+    expect(screen.getByText("Explain how ATP stores usable energy.")).toBeTruthy();
+    expect(screen.getByText("Compare the roles of ATP and ADP.")).toBeTruthy();
+  });
+
+  it("sends the selected same-class lessons as AI sources", async () => {
+    const additionalLesson = {
+      ...lesson,
+      id: "lesson-2",
+      title: "Cell Functions",
+      topic: "Cell functions",
+    };
+    const sourceSpecificDraft = {
+      ...draft,
+      source_lesson_ids: [lesson.id, additionalLesson.id],
+      source_module_id: null,
+      questions: [
+        {
+          ...draft.questions[0],
+          evidence: {
+            ...draft.questions[0].evidence,
+            source_lesson_id: additionalLesson.id,
+          },
+        },
+      ],
+    };
+    configureRequests({
+      lessons: [lesson, additionalLesson],
+      generation: response(201, sourceSpecificDraft),
+    });
+    const user = await setupQuiz();
+    await user.click(
+      screen.getByRole("radio", { name: "This lesson plus selected lessons" }),
+    );
+    await user.click(
+      screen.getByRole("checkbox", { name: /Cell Functions/ }),
+    );
+    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+    await screen.findByRole("button", { name: "Continue to Quiz Records" });
+
+    const generationCall = mocks.authenticatedFetch.mock.calls.find((call) =>
+      call[1].endsWith("/generate-quiz"),
+    );
+    expect(JSON.parse(generationCall[2].body).source_lesson_ids).toEqual([
+      "lesson-1",
+      "lesson-2",
+    ]);
+    expect(screen.getByText("Source lesson: Cell Functions")).toBeTruthy();
+  });
+
+  it("sends a module ID so the server can snapshot all assigned module lessons", async () => {
+    const moduleLesson = {
+      ...lesson,
+      module_id: "module-1",
+    };
+    const additionalLesson = {
+      ...lesson,
+      id: "lesson-2",
+      title: "Cell Functions",
+      topic: "Cell functions",
+      module_id: "module-1",
+    };
+    configureRequests({
+      lessonRecord: moduleLesson,
+      lessons: [moduleLesson, additionalLesson],
+      modules: [
+        {
+          id: "module-1",
+          title: "Cell Biology",
+          class_id: "class-1",
+          class_ids: ["class-1"],
+          subject_id: "subject-1",
+        },
+      ],
+    });
+    const user = await setupQuiz();
+    await user.click(screen.getByRole("radio", { name: "All lessons in a module" }));
+    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+    await screen.findByRole("button", { name: "Continue to Quiz Records" });
+
+    const generationCall = mocks.authenticatedFetch.mock.calls.find((call) =>
+      call[1].endsWith("/generate-quiz"),
+    );
+    expect(JSON.parse(generationCall[2].body).source_module_id).toBe("module-1");
+  });
+
+  it("creates a teacher-reviewed module checkpoint using the module source", async () => {
+    const moduleLesson = { ...lesson, module_id: "module-1" };
+    const moduleData = {
+      id: "module-1",
+      title: "Cell Biology",
+      class_id: "class-1",
+      class_ids: ["class-1"],
+      subject_id: "subject-1",
+    };
+    configureRequests({
+      lessonRecord: moduleLesson,
+      lessons: [moduleLesson],
+      modules: [moduleData],
+      createDraft: response(201, {
+        ...setupDraft,
+        assessment_kind: "module_checkpoint",
+      }),
+    });
+    const user = userEvent.setup();
+    await openTeacherPage();
+    await user.type(screen.getByRole("textbox", { name: "Quiz name" }), "Module Checkpoint");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Subject" }), "subject-1");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Lesson" }), moduleLesson.id);
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Assessment type" }),
+      "module_checkpoint",
+    );
+    expect(screen.getByRole("radio", { name: /Realtime/ }).disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save and Continue" }));
+    await screen.findByRole("button", { name: "Generate Questions" });
+    expect(screen.getByRole("radio", { name: "All lessons in a module" }).checked).toBe(true);
+
+    const createCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[1] === "/api/quizzes" && call[2]?.method === "POST",
+    );
+    expect(JSON.parse(createCall[2].body).assessment_kind).toBe("module_checkpoint");
+
+    await user.click(screen.getByRole("button", { name: "Generate Questions" }));
+    await screen.findByRole("button", { name: "Continue to Quiz Records" });
+    const generationCall = mocks.authenticatedFetch.mock.calls.find((call) =>
+      call[1].endsWith("/generate-quiz"),
+    );
+    expect(JSON.parse(generationCall[2].body).source_module_id).toBe("module-1");
+  });
+
+  it("regenerates one question in place and preserves its points and other questions", async () => {
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    const existingQuestions = [
+      { ...draft.questions[0], points: 3 },
+      ...draft.questions.slice(1),
+    ];
+    const generatedDraft = { ...draft, questions: existingQuestions };
+    const replacementQuestion = {
+      ...draft.questions[0],
+      prompt: "Which molecule transfers energy between cellular processes?",
+      evidence: {
+        ...draft.questions[0].evidence,
+        quote: "ATP transfers energy between cellular processes.",
+      },
+    };
+    const savedDraft = {
+      ...generatedDraft,
+      validation_report: null,
+      questions: [replacementQuestion, ...existingQuestions.slice(1)],
+    };
+    configureRequests({
+      generation: response(201, generatedDraft),
+      regenerate: response(200, {
+        question: replacementQuestion,
+        question_index: 0,
+      }),
+      save: response(200, savedDraft),
+    });
+    const user = await requestDraft();
+
+    await user.click(
+      screen.getByRole("button", { name: "Regenerate question 1 with AI" }),
+    );
+
+    expect(
+      (await screen.findByRole("textbox", { name: "Question 1 text" })).value,
+    ).toBe(replacementQuestion.prompt);
+    expect(screen.getByRole("spinbutton", { name: "Question 1 points" }).value).toBe("3");
+      expect(screen.getByText("Validation has not run")).toBeTruthy();
+    expect(window.confirm).toHaveBeenCalled();
+
+    const regenerateCall = mocks.authenticatedFetch.mock.calls.find(
+      (call) => call[1] === "/api/quizzes/quiz-1/questions/0/regenerate",
+    );
+    expect(regenerateCall[2].method).toBe("POST");
+    expect(JSON.parse(regenerateCall[2].body)).toEqual({
+      question_type: "multiple_choice",
+      existing_prompts: existingQuestions.slice(1).map((question) => question.prompt),
+    });
+
+    await waitFor(() => {
+      const saveCall = mocks.authenticatedFetch.mock.calls.find(
+        (call) => call[1] === "/api/quizzes/quiz-1" && call[2]?.method === "PATCH",
+      );
+      expect(saveCall).toBeTruthy();
+      const savedQuestions = JSON.parse(saveCall[2].body).questions;
+      expect(savedQuestions).toHaveLength(existingQuestions.length);
+      expect(savedQuestions[0].prompt).toBe(replacementQuestion.prompt);
+      expect(savedQuestions[0].points).toBe(3);
+      expect(savedQuestions[1].prompt).toBe(existingQuestions[1].prompt);
+    });
   });
 
   it("prevents duplicate submissions while generation is in progress", async () => {
@@ -1356,7 +1606,7 @@ describe("teacher quiz review", () => {
 
     expect(
       await screen.findByText(
-        "Generation failed validation. Check the selected lesson content and try again.",
+        "Generation failed validation. Check the selected source content and try again.",
       ),
     ).toBeTruthy();
   });
@@ -1416,6 +1666,26 @@ describe("teacher quiz review", () => {
       screen.getByRole("textbox", { name: "Question 4 sample solution" }).value,
     ).toBe("ATP stores usable energy for cell processes.");
     expect(screen.getByText(/Review the evidence for clarity/)).toBeTruthy();
+  });
+
+  it("lets a teacher set per-question points and saves the weighted total", async () => {
+    const user = await requestDraft();
+    const points = await screen.findByRole("spinbutton", {
+      name: "Question 1 points",
+    });
+    await user.clear(points);
+    await user.type(points, "3");
+    expect(screen.getByText("6", { selector: "strong" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Save Draft" }));
+
+    await waitFor(() => {
+      const saveCall = mocks.authenticatedFetch.mock.calls.find(
+        (call) =>
+          call[1] === "/api/quizzes/quiz-1" && call[2]?.method === "PATCH",
+      );
+      expect(saveCall).toBeTruthy();
+      expect(JSON.parse(saveCall[2].body).questions[0].points).toBe(3);
+    });
   });
 
   it("previews the full quiz without answers, validation, or teacher review controls", async () => {

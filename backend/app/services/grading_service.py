@@ -1,6 +1,6 @@
 """Class record, Grade Setup, Grading Sheet and compliance report.
 
-One "class record" (every student × every published quiz and activity of a
+One "class record" (every student × every published official quiz and activity of a
 class + subject) feeds three pages:
 - Grading Sheet: component percentages, initial grade, transmuted grade.
 - Reports (#31): who complied and who did not, per item.
@@ -34,6 +34,7 @@ from app.db.models import (
 )
 from app.services import quiz_results_service
 from app.services.lesson_access_service import teacher_can_manage_lesson
+from app.services.quiz_scoring import question_points
 from app.services.section_service import get_sections, owners_in_sections
 from app.validation.lesson_validation import validate_document_id
 
@@ -209,11 +210,18 @@ def _roster(session: Session, class_id: str) -> list[tuple[str, str]]:
 def _quiz_max_points(quiz: Quiz) -> float:
     total = 0
     for question in quiz.questions or []:
-        if isinstance(question, dict) and question.get("type") == "essay":
-            rubric = question.get("rubric")
-            total += len(rubric) if isinstance(rubric, list) and rubric else 1
-        else:
-            total += 1
+        if not isinstance(question, dict):
+            raise HTTPException(
+                status_code=500,
+                detail="Stored quiz data is invalid.",
+            )
+        try:
+            total += question_points(question)
+        except ValueError:
+            raise HTTPException(
+                status_code=500,
+                detail="Stored quiz data is invalid.",
+            ) from None
     return float(total)
 
 
@@ -250,6 +258,7 @@ def _class_record(session: Session, teacher_uid: str, class_id: str, subject_id:
             .where(Quiz.subject_id == subject_id)
             .where(Quiz.status == "published")
             .where(Quiz.teacher_id == teacher_uid)
+            .where(Quiz.assessment_kind == "official")
         ).all()
         if item.id in quiz_ids or (not get_sections(session, "quiz", item.id) and item.target_class_id == class_id)
     ]

@@ -83,18 +83,22 @@ class SourceGroundingValidator:
                     question_index=question_index,
                 )
             )
-        elif block_index < 0 or block_index >= len(lesson.passages):
+        elif block_index < 0:
             issues.append(
                 ValidationIssue(
                     severity="error",
                     stage="grounding",
-                    message=f"Cited block_index {block_index} is out of range for lesson with {len(lesson.passages)} blocks.",
+                    message=f"Cited block_index {block_index} is invalid.",
                     question_index=question_index,
                 )
             )
 
         # 1. Programmatic quote verification in cited block
-        passage = lesson.get_passage_by_index(block_index) if block_index is not None else None
+        passage = (
+            lesson.get_passage_by_index(block_index, evidence.source_lesson_id)
+            if block_index is not None
+            else None
+        )
         if passage:
             norm_passage = normalize_whitespace(passage.text)
             if norm_quote.lower() in norm_passage.lower():
@@ -104,7 +108,11 @@ class SourceGroundingValidator:
                 # Quote not in cited block; check if it exists in any OTHER block
                 found_in_other = False
                 for other_p in lesson.passages:
-                    if other_p.block_index != block_index:
+                    if (
+                        other_p.block_index != block_index
+                        or other_p.source_lesson_id
+                        != evidence.source_lesson_id
+                    ):
                         if norm_quote.lower() in normalize_whitespace(other_p.text).lower():
                             quote_valid = True
                             block_ref_valid = False
@@ -114,8 +122,8 @@ class SourceGroundingValidator:
                                     severity="error",
                                     stage="grounding",
                                     message=(
-                                        f"Evidence quote was not found in cited block {block_index}, "
-                                        f"but exists in block {other_p.block_index} (block reference mismatch)."
+                                        "Evidence quote was not found in the cited source block, "
+                                        "but exists in another block (block reference mismatch)."
                                     ),
                                     question_index=question_index,
                                 )

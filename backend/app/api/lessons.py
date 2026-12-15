@@ -24,6 +24,8 @@ from app.models.generation import (
     QuizDraftCreateRequest,
     QuizDraftUpdateRequest,
     PublishQuizRequest,
+    QuestionRegenerateRequest,
+    QuestionRegenerateResponse,
 )
 from app.models.lesson import (
     LessonCreateRequest,
@@ -77,6 +79,7 @@ from app.services.lesson_quiz_service import (
     list_quiz_drafts as list_quiz_drafts_service,
     list_published_quizzes as list_published_quizzes_service,
     publish_quiz as publish_quiz_service,
+    regenerate_quiz_question as regenerate_quiz_question_service,
     unpublish_quiz as unpublish_quiz_service,
     quiz_draft_response,
     update_quiz_draft as update_quiz_draft_service,
@@ -415,6 +418,30 @@ def generate_quiz_for_lesson(
         session=session,
         lesson_id=lesson_id,
         lesson_data=lesson_data,
+        teacher_uid=teacher_uid,
+        body=body,
+        orchestrator=orchestrator,
+    )
+
+
+@router.post(
+    "/quizzes/{quiz_id}/questions/{question_index}/regenerate",
+    response_model=QuestionRegenerateResponse,
+)
+def regenerate_quiz_question(
+    quiz_id: str,
+    question_index: int,
+    body: QuestionRegenerateRequest,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    orchestrator: QuizGenerationOrchestrator = Depends(get_quiz_orchestrator),
+    session: Session = Depends(get_session),
+) -> QuestionRegenerateResponse:
+    teacher_uid = require_role(decoded_token, "teacher")
+    validate_active_account(session, teacher_uid, "teacher")
+    return regenerate_quiz_question_service(
+        session=session,
+        quiz_id=quiz_id,
+        question_index=question_index,
         teacher_uid=teacher_uid,
         body=body,
         orchestrator=orchestrator,

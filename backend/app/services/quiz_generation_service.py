@@ -7,7 +7,7 @@ from app.ai.prompt_builder import build_quiz_prompt
 from app.extraction.lesson_text import (
     ExtractedLessonContent,
     ExtractedPassage,
-    evidence_id_for_passage,
+    evidence_id_for_extracted_passage,
 )
 from app.models.generation import (
     EssayQuestion,
@@ -154,6 +154,7 @@ class QuizGenerationService:
         resolved_question["evidence"] = {
             "quote": passage.text,
             "block_index": passage.block_index,
+            "source_lesson_id": passage.source_lesson_id,
         }
         return resolved_question
 
@@ -226,7 +227,7 @@ class QuizGenerationService:
             )
 
         evidence_map = {
-            evidence_id_for_passage(lesson.lesson_id, passage.block_index): passage
+            evidence_id_for_extracted_passage(lesson, passage): passage
             for passage in lesson.passages
         }
 

@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
 import { auth } from "../../../services/firebase.js";
 import { authenticatedFetch } from "../../../services/api.js";
+import { formatPoints, getQuestionPoints } from "./questionPoints.js";
 
 function lessonBlockText(block) {
   if (typeof block?.text === "string") return block.text;
@@ -22,6 +23,7 @@ function formatQuizDraftUpdateRequest(draft) {
     title: typeof draft.title === "string" ? draft.title.trim() : draft.title,
     questions: (draft.questions || []).map((question) => {
       const formatted = { ...question };
+      formatted.points = getQuestionPoints(formatted);
       if (formatted.type === "essay" && typeof formatted.sample_solution === "string") {
         formatted.sample_solution = formatted.sample_solution.trim() || null;
       }
@@ -79,12 +81,17 @@ function Evidence({ evidence, lesson }) {
     Number.isInteger(evidence.block_index) && evidence.block_index >= 0
       ? `content block ${evidence.block_index + 1}`
       : "lesson content";
+  const sourceTitle =
+    lesson?.title ||
+    (evidence.source_lesson_id
+      ? `Unavailable source lesson (${evidence.source_lesson_id})`
+      : "Selected lesson");
 
   return (
     <div className="quiz-evidence">
       <blockquote>{evidence.quote}</blockquote>
       <p>
-        Source: <strong>{lesson?.title || "Selected lesson"}</strong>, {sourceReference}.
+        Source: <strong>{sourceTitle}</strong>, {sourceReference}.
       </p>
       {evidence.context && <p>{evidence.context}</p>}
     </div>
@@ -95,6 +102,7 @@ function QuestionReview({
   question,
   index,
   lesson,
+  sourceLessons,
   setDraft,
   onEdit,
   validation,
@@ -102,9 +110,15 @@ function QuestionReview({
   previewMode,
   onDeleteQuestion,
   onMoveQuestion,
+  onRegenerateQuestion,
+  regenerating,
   compactSettings,
 }) {
   const number = index + 1;
+  const evidenceLesson =
+    sourceLessons.find(
+      (sourceLesson) => sourceLesson.id === question.evidence?.source_lesson_id,
+    ) || (question.evidence?.source_lesson_id ? null : lesson);
   const edit = (field, value) => {
     if (readOnly) return;
     if (onEdit) {
@@ -150,24 +164,25 @@ function QuestionReview({
 
       <section className="quiz-editor-section quiz-editor-evidence">
         <h5>Lesson Evidence</h5>
-        {lesson?.content?.blocks?.length > 0 ? (
+        {evidenceLesson?.content?.blocks?.length > 0 ? (
           <label className="quiz-edit-field">
-            Source lesson: {lesson.title}
+            Source lesson: {evidenceLesson.title}
             <select
               aria-label={`Question ${number} evidence block`}
               value={question.evidence?.block_index ?? ""}
               disabled={readOnly}
               onChange={(event) => {
                 const blockIndex = Number(event.target.value);
-                const block = lesson.content.blocks[blockIndex];
+                const block = evidenceLesson.content.blocks[blockIndex];
                 edit("evidence", {
                   ...question.evidence,
                   block_index: blockIndex,
                   quote: lessonBlockText(block),
+                  source_lesson_id: evidenceLesson.id,
                 });
               }}
             >
-              {lesson.content.blocks.map((block, blockIndex) => (
+              {evidenceLesson.content.blocks.map((block, blockIndex) => (
                 <option value={blockIndex} key={blockIndex}>
                   Block {blockIndex + 1}: {lessonBlockText(block).slice(0, 70)}
                 </option>
@@ -190,7 +205,7 @@ function QuestionReview({
             </span>
           </label>
         ) : (
-          <Evidence evidence={question.evidence} lesson={lesson} />
+          <Evidence evidence={question.evidence} lesson={evidenceLesson} />
         )}
       </section>
     </>
@@ -226,6 +241,17 @@ function QuestionReview({
                 </button>
               </>
             )}
+            {onRegenerateQuestion && (
+              <button
+                type="button"
+                className="secondary-button"
+                aria-label={`Regenerate question ${number} with AI`}
+                disabled={regenerating}
+                onClick={() => onRegenerateQuestion(index)}
+              >
+                {regenerating ? "Regenerating..." : "Regenerate"}
+              </button>
+            )}
             {onDeleteQuestion && (
               <button
                 type="button"
@@ -242,6 +268,7 @@ function QuestionReview({
       {previewMode ? (
         <div className="quiz-student-preview-question">
           <p>{question.prompt}</p>
+          <p>{formatPoints(getQuestionPoints(question))}</p>
           {question.type === "multiple_choice" && (
             <ul>
               {(question.options ?? []).map((option, optionIndex) => (
@@ -281,6 +308,40 @@ function QuestionReview({
             disabled={readOnly}
             onChange={(event) => edit("prompt", event.target.value)}
           />
+        </label>
+        <label className="quiz-edit-field">
+          Points for this question
+          <input
+            aria-label={`Question ${number} points`}
+            type="number"
+            min="1"
+            max="1000"
+            step="1"
+            value={question.points === "" ? "" : getQuestionPoints(question)}
+            aria-invalid={
+              question.points != null &&
+              question.points !== "" &&
+              (!Number.isInteger(question.points) ||
+                question.points < 1 ||
+                question.points > 1000)
+            }
+            disabled={readOnly}
+            onChange={(event) =>
+              edit(
+                "points",
+                event.target.value === "" ? "" : Number(event.target.value),
+              )
+            }
+          />
+          {question.points != null &&
+            question.points !== "" &&
+            (!Number.isInteger(question.points) ||
+              question.points < 1 ||
+              question.points > 1000) && (
+              <span className="quiz-field-error" role="alert">
+                Points must be a whole number from 1 to 1000.
+              </span>
+            )}
         </label>
       </section>
 
@@ -444,6 +505,7 @@ function QuestionReview({
 export default function DraftReview({
   draft,
   lesson,
+  sourceLessons = [],
   setDraft,
   user,
   onSaved,
@@ -455,10 +517,12 @@ export default function DraftReview({
   onMoveQuestion,
   reviewNoticeDismissed,
   onDismissReviewNotice,
+  onPreviewModeChange,
 }) {
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState("");
   const [saveError, setSaveError] = useState("");
+  const [regeneratingIndex, setRegeneratingIndex] = useState(null);
   const [isDirty, setIsDirty] = useState(false);
   const [autoSaveStatus, setAutoSaveStatus] = useState("saved");
   const [previewMode, setPreviewMode] = useState(false);
@@ -609,6 +673,72 @@ export default function DraftReview({
     onMoveQuestion?.(index, direction);
   };
 
+  // Plan §5.2: replace one question with a new AI question from the same
+  // sources. The result is only applied in the editor; the teacher saves it.
+  const regenerateQuestion = async (index) => {
+    const current = draft.questions[index];
+    if (isPublished || previewMode || regeneratingIndex !== null || !current || !draft.id) return;
+    if (
+      !window.confirm(
+        `Replace question ${index + 1} with a new AI-generated ${current.type.replaceAll("_", " ")} question? Your edits to this question will be lost.`,
+      )
+    ) {
+      return;
+    }
+    setRegeneratingIndex(index);
+    setSaveError("");
+    setSaveSuccess("");
+    try {
+      const response = await authenticatedFetch(
+        activeUser,
+        `/api/quizzes/${encodeURIComponent(draft.id)}/questions/${index}/regenerate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            question_type: current.type,
+            existing_prompts: draft.questions
+              .filter((_, questionIndex) => questionIndex !== index)
+              .map((question) => question.prompt)
+              .filter(Boolean),
+          }),
+        },
+      );
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!response.ok || !payload?.question) {
+        setSaveError(
+          typeof payload?.detail === "string"
+            ? payload.detail
+            : "The question could not be regenerated. Please try again.",
+        );
+        return;
+      }
+      // Keep the teacher's point value for this slot.
+      const replacement = current.points != null && current.points !== ""
+        ? { ...payload.question, points: current.points }
+        : payload.question;
+      markDirty();
+      setDraft((latest) => ({
+        ...latest,
+        questions: latest.questions.map((question, questionIndex) =>
+          questionIndex === index ? replacement : question,
+        ),
+        validation_report: null,
+      }));
+      setSaveSuccess(`Question ${index + 1} was regenerated. Review it, then save the draft.`);
+    } catch (error) {
+      console.error("Question regeneration failed:", error);
+      setSaveError("The question could not be regenerated. Check your connection and try again.");
+    } finally {
+      setRegeneratingIndex(null);
+    }
+  };
+
   const report = draft.validation_report;
   const generalIssues = report?.general_issues ?? [];
   const questionIssues = (report?.question_reports ?? []).flatMap((questionReport) =>
@@ -678,7 +808,11 @@ export default function DraftReview({
               type="button"
               className="secondary-button quiz-student-preview-toggle"
               aria-pressed={previewMode}
-              onClick={() => setPreviewMode((current) => !current)}
+              onClick={() => {
+                const nextPreviewMode = !previewMode;
+                setPreviewMode(nextPreviewMode);
+                onPreviewModeChange?.(nextPreviewMode);
+              }}
             >
               {previewMode ? "Exit Student Preview" : "Student Preview"}
             </button>
@@ -944,6 +1078,7 @@ export default function DraftReview({
             index={index}
             key={`${index}-${question.type}`}
             lesson={lesson}
+            sourceLessons={sourceLessons}
             question={question}
             setDraft={setDraft}
             readOnly={isPublished || previewMode}
@@ -951,6 +1086,8 @@ export default function DraftReview({
             onEdit={markDirty}
             onDeleteQuestion={mode === "review" && onDeleteQuestion ? deleteQuestion : undefined}
             onMoveQuestion={mode === "review" && onMoveQuestion ? moveQuestion : undefined}
+            onRegenerateQuestion={draft.status === "draft" && draft.id ? regenerateQuestion : undefined}
+            regenerating={regeneratingIndex === index}
             compactSettings={mode === "maker"}
             validation={report?.question_reports?.find(
               (questionReport) => questionReport.question_index === index,

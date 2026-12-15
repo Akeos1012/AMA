@@ -69,6 +69,43 @@
   border: 0;
 }
 
+.quiz-source-mode,
+.quiz-source-lesson-list {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+}
+
+.quiz-source-mode legend,
+.quiz-source-lesson-list legend {
+  margin-bottom: 4px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.quiz-source-mode label,
+.quiz-source-lesson-list label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.quiz-source-mode input,
+.quiz-source-lesson-list input {
+  width: auto;
+  margin-top: 2px;
+  accent-color: var(--color-brand);
+}
+
+.quiz-source-module {
+  display: grid;
+  gap: 8px;
+  max-width: 520px;
+}
+
 .quiz-delivery-mode legend {
   grid-column: 1 / -1;
   margin-bottom: 8px;
@@ -2793,4 +2830,31 @@
 .quiz-results-section-tag {
   font-size: 0.8rem;
   color: var(--color-muted);
+}
+
+/* Source overview: grade level and learning objectives (plan §5.1 step 3) */
+.quiz-source-overview {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: #fafafa;
+}
+
+.quiz-source-overview h4,
+.quiz-source-overview p {
+  margin: 0;
+}
+
+.quiz-source-overview-lessons {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.quiz-source-overview-lessons ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
 }

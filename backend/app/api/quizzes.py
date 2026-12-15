@@ -4,12 +4,13 @@ from typing import Any
 from fastapi import APIRouter, Depends, status
 
 from app.api.auth import verify_firebase_token
-from app.api.lessons import require_role
+from app.api.lessons import get_quiz_orchestrator, require_role
 from app.models.student_quiz import (
     StudentQuizAttemptSaveRequest,
     StudentQuizAttemptSaveResponse,
     StudentQuizListResponse,
     StudentQuizResponse,
+    LessonPracticeStartResponse,
     StudentQuizSubmissionRequest,
     StudentQuizSubmissionResponse,
 )
@@ -29,6 +30,8 @@ from app.models.realtime_quiz import (
     RealtimeSessionHistoryItem,
 )
 from app.services.lesson_access_service import validate_active_account
+from app.services.lesson_quiz_service import create_lesson_practice_quiz
+from app.services.quiz_generation_orchestrator import QuizGenerationOrchestrator
 from app.services.quiz_results_service import (
     get_student_quiz_results,
     get_student_quiz_result,
@@ -83,6 +86,27 @@ def read_student_quizzes(
     student_uid = require_role(decoded_token, "student")
     validate_active_account(session, student_uid, "student")
     return list_student_quizzes(session, student_uid)
+
+
+@router.post(
+    "/student/lessons/{lesson_id}/practice",
+    response_model=LessonPracticeStartResponse,
+)
+def create_student_lesson_practice(
+    lesson_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    orchestrator: QuizGenerationOrchestrator = Depends(get_quiz_orchestrator),
+    session: Session = Depends(get_session),
+) -> LessonPracticeStartResponse:
+    student_uid = require_role(decoded_token, "student")
+    validate_active_account(session, student_uid, "student")
+    quiz = create_lesson_practice_quiz(
+        session, lesson_id, student_uid, orchestrator
+    )
+    return LessonPracticeStartResponse(
+        quiz_id=quiz.id,
+        version=quiz.formative_version,
+    )
 
 
 @router.get("/student/quizzes/{quiz_id}", response_model=StudentQuizResponse)

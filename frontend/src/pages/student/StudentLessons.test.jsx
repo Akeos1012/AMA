@@ -15,6 +15,7 @@ const lessonStyles = readFileSync(
 const mocks = vi.hoisted(() => ({
   user: { uid: "student-1" },
   authenticatedFetch: vi.fn(),
+  assign: vi.fn(),
 }));
 
 vi.mock("../../services/firebase.js", () => ({
@@ -80,10 +81,15 @@ function configureRequests({
 beforeEach(() => {
   mocks.user = { uid: "student-1" };
   mocks.authenticatedFetch.mockReset();
+  mocks.assign.mockReset();
+  vi.stubGlobal("location", { ...window.location, assign: mocks.assign, search: "" });
   configureRequests();
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("student lessons", () => {
   it("groups lessons under published module headings", async () => {
@@ -116,6 +122,9 @@ describe("student lessons", () => {
     const moduleSection = await screen.findByRole("region", { name: "Module 1: Earth" });
     expect(within(moduleSection).getByRole("heading", { name: "Geology" })).toBeTruthy();
     expect(within(moduleSection).queryByRole("heading", { name: "Rocks" })).toBeNull();
+    expect(
+      within(moduleSection).getByRole("link", { name: "View module checkpoint" }).getAttribute("href"),
+    ).toBe("/student/quizzes?module=module-1");
     expect(screen.getByText("Start here.")).toBeTruthy();
     const otherSection = screen.getByRole("region", { name: "Other lessons" });
     expect(within(otherSection).getByRole("heading", { name: "Rocks" })).toBeTruthy();
@@ -182,6 +191,28 @@ describe("student lessons", () => {
 
     await user.click(screen.getByRole("button", { name: "Back to Lessons" }));
     expect(await screen.findByRole("button", { name: "Read Lesson" })).toBeTruthy();
+  });
+
+  it("creates and opens a lesson practice quiz", async () => {
+    mocks.authenticatedFetch.mockImplementation((_user, endpoint) => {
+      if (endpoint === "/api/lessons") return Promise.resolve(response(200, availableLessons));
+      if (endpoint === "/api/lessons/geology-1") return Promise.resolve(response(200, lessonDetail));
+      if (endpoint === "/api/student/lessons/geology-1/practice") {
+        return Promise.resolve(response(200, { quiz_id: "practice-quiz", version: 1 }));
+      }
+      return Promise.resolve(response(404, { detail: "Not found" }));
+    });
+    const user = userEvent.setup();
+    render(<StudentLessons />);
+    await user.click(await screen.findByRole("button", { name: "Read Lesson" }));
+    await user.click(await screen.findByRole("button", { name: "Start Test Your Skills" }));
+
+    expect(mocks.authenticatedFetch).toHaveBeenCalledWith(
+      mocks.user,
+      "/api/student/lessons/geology-1/practice",
+      { method: "POST" },
+    );
+    expect(mocks.assign).toHaveBeenCalledWith("/student/quizzes?quiz=practice-quiz");
   });
 
   it("preserves line breaks in paragraph sections and bullet symbols", async () => {

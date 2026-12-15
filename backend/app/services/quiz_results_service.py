@@ -24,6 +24,7 @@ from app.services.lesson_access_service import (
     require_active_class,
     teacher_can_manage_lesson,
 )
+from app.services.quiz_scoring import question_points
 from app.services.section_service import get_sections
 from app.services.student_quiz_service import _student_can_access_quiz
 from app.validation.lesson_validation import validate_document_id
@@ -211,7 +212,13 @@ def _score_attempt(
         answer = answers_by_id[question_id]
         correctness = "incorrect"
         question_earned = 0
-        question_possible = 1
+        try:
+            question_possible = question_points(question)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Stored quiz data is invalid.",
+            ) from None
         correct_answer: str | bool | None = None
         rubric_results: list[QuizRubricCriterionResult] = []
 
@@ -265,7 +272,7 @@ def _score_attempt(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Stored quiz data is invalid.",
                 )
-            question_possible = len(rubric)
+            rubric_count = len(rubric)
             grades = saved_essay_grades.get(str(question_id))
             if not is_answered:
                 correctness = "not_submitted"
@@ -290,12 +297,15 @@ def _score_attempt(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                         detail="Stored quiz result data is invalid.",
                     )
-                question_earned = sum(grades)
+                met_count = sum(grades)
+                question_earned = round(
+                    question_possible * met_count / rubric_count, 4
+                )
                 correctness = (
                     "correct"
-                    if question_earned == question_possible
+                    if met_count == rubric_count
                     else "incorrect"
-                    if question_earned == 0
+                    if met_count == 0
                     else "partially_correct"
                 )
                 rubric_results = [
@@ -322,7 +332,7 @@ def _score_attempt(
                 if correct
                 else "incorrect"
             )
-            question_earned = int(correct)
+            question_earned = question_possible if correct else 0
         prompt = question.get("prompt")
         if not isinstance(prompt, str):
             raise HTTPException(

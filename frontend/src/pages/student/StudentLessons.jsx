@@ -96,6 +96,8 @@ export default function StudentLessons() {
   const [selectedLesson, setSelectedLesson] = useState(null);
   const [isLoadingLesson, setIsLoadingLesson] = useState(false);
   const [lessonError, setLessonError] = useState("");
+  const [isStartingPractice, setIsStartingPractice] = useState(false);
+  const [practiceError, setPracticeError] = useState("");
 
   useEffect(() => {
     let isMounted = true;
@@ -194,6 +196,33 @@ export default function StudentLessons() {
     setSelectedLessonId("");
     setSelectedLesson(null);
     setLessonError("");
+  };
+
+  const startPractice = async () => {
+    if (!activeUser || !selectedLesson || isStartingPractice) return;
+    setIsStartingPractice(true);
+    setPracticeError("");
+    try {
+      const response = await authenticatedFetch(
+        activeUser,
+        `/api/student/lessons/${encodeURIComponent(selectedLesson.id)}/practice`,
+        { method: "POST" },
+      );
+      const data = await parseResponse(response);
+      if (typeof data?.quiz_id !== "string" || !data.quiz_id) {
+        throw new Error("The practice quiz could not be opened.");
+      }
+      location.assign(
+        `/student/quizzes?quiz=${encodeURIComponent(data.quiz_id)}`,
+      );
+    } catch (error) {
+      console.error("Could not start lesson practice:", error);
+      setPracticeError(
+        error.message || "Unable to start Test Your Skills. Please try again.",
+      );
+    } finally {
+      setIsStartingPractice(false);
+    }
   };
 
   const selectedLessonSummary = lessons.find(
@@ -317,6 +346,28 @@ export default function StudentLessons() {
                   </section>
                 )}
                 <LessonContent content={lesson.content} />
+                <section
+                  className="student-lesson-practice"
+                  aria-labelledby="student-lesson-practice-heading"
+                >
+                  <div>
+                    <h2 id="student-lesson-practice-heading">Test Your Skills</h2>
+                    <p>Try a short practice quiz based on this lesson. Attempts are unlimited.</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={isStartingPractice}
+                    onClick={startPractice}
+                  >
+                    {isStartingPractice ? "Preparing practice quiz..." : "Start Test Your Skills"}
+                  </button>
+                  {practiceError && (
+                    <p className="student-lessons-state" role="alert">
+                      {practiceError}
+                    </p>
+                  )}
+                </section>
               </article>
             ) : null}
           </div>
@@ -353,6 +404,12 @@ export default function StudentLessons() {
                   {module.description && <p>{module.description}</p>}
                 </header>
                 {renderLessonCards(moduleLessons)}
+                <a
+                  className="student-module-checkpoint"
+                  href={`/student/quizzes?module=${encodeURIComponent(module.id)}`}
+                >
+                  View module checkpoint
+                </a>
               </section>
             ))}
             {otherLessons.length > 0 && (

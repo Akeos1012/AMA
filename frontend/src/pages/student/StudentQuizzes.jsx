@@ -9,6 +9,7 @@ import {
   onAuthStateChanged,
 } from "../../services/firebase.js";
 import "./StudentQuizzes.css";
+import { formatPoints } from "../teacher/quizzes/questionPoints.js";
 
 async function parseResponse(response) {
   let data;
@@ -92,6 +93,11 @@ export default function StudentQuizzes() {
   const [roomCode, setRoomCode] = useState(
     () => new URLSearchParams(window.location.search).get("room")?.toUpperCase() || "",
   );
+  const requestedAssessmentRef = useRef({
+    quizId: new URLSearchParams(window.location.search).get("quiz"),
+    moduleId: new URLSearchParams(window.location.search).get("module"),
+  });
+  const autoOpenedAssessmentRef = useRef(false);
   const [realtimeSession, setRealtimeSession] = useState(null);
   const [realtimeState, setRealtimeState] = useState(null);
   const [realtimeError, setRealtimeError] = useState("");
@@ -306,6 +312,39 @@ export default function StudentQuizzes() {
     }
   };
 
+  useEffect(() => {
+    const request = requestedAssessmentRef.current;
+    if (
+      autoOpenedAssessmentRef.current ||
+      isLoading ||
+      !activeUser ||
+      isLoadingQuiz ||
+      (!request.quizId && !request.moduleId)
+    ) {
+      return;
+    }
+
+    autoOpenedAssessmentRef.current = true;
+    const quiz = request.quizId
+      ? quizzes.find((item) => item.id === request.quizId)
+      : quizzes
+          .filter(
+            (item) =>
+              item.assessment_kind === "module_checkpoint" &&
+              item.source_module_id === request.moduleId,
+          )
+          .sort((left, right) => right.formative_version - left.formative_version)[0];
+    if (quiz) {
+      openQuiz(quiz.id);
+    } else {
+      setQuizError(
+        request.moduleId
+          ? "There is no teacher-published checkpoint for this module yet."
+          : "This assessment is not available to your account.",
+      );
+    }
+  }, [activeUser, isLoading, isLoadingQuiz, openQuiz, quizzes]);
+
   const submitQuiz = async (event) => {
     event.preventDefault();
     if (!activeUser || !selectedQuiz || isSubmitting) return;
@@ -345,6 +384,12 @@ export default function StudentQuizzes() {
         },
       );
       await parseResponse(response);
+      if (
+        selectedQuiz.assessment_kind === "lesson_practice" ||
+        selectedQuiz.assessment_kind === "module_checkpoint"
+      ) {
+        await loadStudentResults(selectedQuiz);
+      }
       setSelectedQuiz(null);
       setRemainingSeconds(null);
       setAnswers({});
@@ -484,6 +529,14 @@ export default function StudentQuizzes() {
             {quizzes.map((quiz) => (
               <article className="student-quiz-card" key={quiz.id}>
                 <h4>{quiz.title}</h4>
+                {quiz.assessment_kind === "lesson_practice" && (
+                  <p className="student-quiz-settings">Test Your Skills · Unlimited attempts</p>
+                )}
+                {quiz.assessment_kind === "module_checkpoint" && (
+                  <p className="student-quiz-settings">
+                    Module checkpoint · Version {quiz.formative_version}
+                  </p>
+                )}
                 {quiz.description ? (
                   <p className="student-quiz-description">{quiz.description}</p>
                 ) : (
@@ -664,7 +717,10 @@ export default function StudentQuizzes() {
                     ))}
                   </p>
                 )}
-                <h5>{realtimeState.current_question.prompt}</h5>
+                <h5>
+                  {realtimeState.current_question.prompt}
+                  {` · ${formatPoints(realtimeState.current_question.points)}`}
+                </h5>
                 {realtimeState.current_question.type === "multiple_choice" ? (
                   realtimeState.current_question.options.map((option) => (
                     <label key={option}>
@@ -804,7 +860,9 @@ export default function StudentQuizzes() {
             <form onSubmit={submitQuiz}>
               {selectedQuiz.questions.map((question, index) => (
                 <fieldset className="student-quiz-question" key={question.id}>
-                  <legend>{index + 1}. {question.prompt}</legend>
+                  <legend>
+                    {index + 1}. {question.prompt} · {formatPoints(question.points)}
+                  </legend>
                   {question.type === "multiple_choice" ? (
                     question.options.map((option) => (
                       <label key={option}>

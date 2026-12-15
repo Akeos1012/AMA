@@ -31,6 +31,7 @@ from app.services.lesson_access_service import (
     require_active_subject,
     teacher_can_manage_lesson,
 )
+from app.services.quiz_scoring import question_points, realtime_question_score
 from app.services.student_quiz_service import (
     _active_student_class_ids,
     _student_can_access_quiz,
@@ -42,6 +43,16 @@ from app.services.worker_backoff import FailureBackoff
 ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 WAITING_SESSION_TIMEOUT = timedelta(minutes=30)
 logger = logging.getLogger("app.services.realtime_quiz_service")
+
+
+def _validated_question_points(question: dict[str, Any]) -> int:
+    try:
+        return question_points(question)
+    except ValueError:
+        raise HTTPException(
+            status_code=500,
+            detail="Stored realtime quiz is invalid.",
+        ) from None
 
 
 def _session_quiz(session: Session, realtime_session: RealtimeQuizSession) -> dict[str, Any]:
@@ -109,6 +120,8 @@ def create_realtime_session(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Realtime quizzes cannot include essay questions.",
         )
+    for question in questions:
+        _validated_question_points(question)
 
     class_id = quiz.target_class_id or quiz.class_id
     subject_id = quiz.subject_id
@@ -349,6 +362,7 @@ def _session_view(
             "id": source_index,
             "type": question.get("type"),
             "prompt": question.get("prompt"),
+            "points": _validated_question_points(question),
             **({"options": options} if question.get("type") == "multiple_choice" else {}),
         }
         current_responses = session.exec(
@@ -568,7 +582,7 @@ def submit_realtime_answer(
         0,
         min(duration_ms, prior_elapsed_ms + max(0, int((now - started).total_seconds() * 1000))),
     )
-    score = math.floor(1000 * (1 - response_time_ms / duration_ms)) if correct else 0
+    score = realtime_question_score(question, response_time_ms, duration_ms) if correct else 0
 
     response = RealtimeQuizResponse(
         id=str(uuid.uuid4()),

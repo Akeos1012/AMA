@@ -86,6 +86,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState({}, "", "/");
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -99,6 +100,49 @@ describe("student published quizzes", () => {
     expect(screen.getByText("Answered", { selector: ".student-quiz-status" })).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Start Quiz" })).toHaveLength(1);
     expect(screen.getByText("Grade 1 - A")).toBeTruthy();
+  });
+
+  it("labels formative assessments and opens a quiz requested by its URL", async () => {
+    const practice = {
+      id: "practice-1",
+      title: "Test Your Skills: Geology",
+      status: "open",
+      assessment_kind: "lesson_practice",
+      unlimited_attempts: true,
+    };
+    const checkpoint = {
+      id: "checkpoint-1",
+      title: "Module checkpoint",
+      status: "open",
+      assessment_kind: "module_checkpoint",
+      source_module_id: "module-1",
+      formative_version: 2,
+    };
+    mocks.authenticatedFetch.mockImplementation((_user, endpoint) => {
+      if (endpoint === "/api/student/quizzes") {
+        return Promise.resolve(response(200, [practice, checkpoint]));
+      }
+      if (endpoint === "/api/student/quizzes/practice-1") {
+        return Promise.resolve(response(200, {
+          ...quizDetail,
+          id: "practice-1",
+          title: practice.title,
+          assessment_kind: "lesson_practice",
+          questions: [quizDetail.questions[0]],
+        }));
+      }
+      return Promise.resolve(response(404, { detail: "Not found" }));
+    });
+    window.history.replaceState({}, "", "/student/quizzes?quiz=practice-1");
+
+    render(<StudentQuizzes />);
+    expect(await screen.findByText("Test Your Skills · Unlimited attempts")).toBeTruthy();
+    expect(screen.getByText("Module checkpoint · Version 2")).toBeTruthy();
+    expect(await screen.findByText(/Which organelle generates ATP\?/)).toBeTruthy();
+    expect(mocks.authenticatedFetch).toHaveBeenCalledWith(
+      mocks.user,
+      "/api/student/quizzes/practice-1",
+    );
   });
 
   it("opens and submits an available quiz, then displays Answered", async () => {
@@ -127,6 +171,66 @@ describe("student published quizzes", () => {
       ],
     });
     expect(screen.queryByText("correct_answer")).toBeNull();
+  });
+
+  it("shows formative score and explanations immediately after submission", async () => {
+    const practice = {
+      id: "practice-1",
+      title: "Test Your Skills: Geology",
+      status: "open",
+      assessment_kind: "lesson_practice",
+      unlimited_attempts: true,
+    };
+    const practiceDetail = {
+      ...quizDetail,
+      id: "practice-1",
+      title: practice.title,
+      assessment_kind: "lesson_practice",
+      questions: [quizDetail.questions[0]],
+    };
+    const results = {
+      title: practice.title,
+      answer_key_released: true,
+      best_attempt_id: "attempt-1",
+      attempts: [{
+        attempt_id: "attempt-1",
+        attempt_number: 1,
+        score: { earned_points: 1, possible_points: 1, percentage: 100, passed: true },
+        questions: [{
+          question_id: 0,
+          prompt: "Which organelle generates ATP?",
+          student_answer: "Mitochondria",
+          correctness: "correct",
+          correct_answer: "Mitochondria",
+          explanation: "Mitochondria generate ATP.",
+        }],
+      }],
+    };
+    mocks.authenticatedFetch.mockImplementation((_user, endpoint) => {
+      if (endpoint === "/api/student/quizzes") return Promise.resolve(response(200, [practice]));
+      if (endpoint === "/api/student/quizzes/practice-1") {
+        return Promise.resolve(response(200, practiceDetail));
+      }
+      if (endpoint === "/api/student/quizzes/practice-1/submit") {
+        return Promise.resolve(response(200, { id: "practice-1", status: "answered" }));
+      }
+      if (endpoint === "/api/student/quizzes/practice-1/results") {
+        return Promise.resolve(response(200, results));
+      }
+      return Promise.resolve(response(404, { detail: "Not found" }));
+    });
+
+    const user = userEvent.setup();
+    render(<StudentQuizzes />);
+    await user.click(await screen.findByRole("button", { name: "Start Quiz" }));
+    await user.click(await screen.findByLabelText("Mitochondria"));
+    await user.click(screen.getByRole("button", { name: "Submit Quiz" }));
+
+    expect(await screen.findByRole("heading", {
+      name: "Test Your Skills: Geology results",
+    })).toBeTruthy();
+    expect(screen.getByText(/Score: 1\/1 · 100% · Passed/)).toBeTruthy();
+    expect(screen.getByText("Mitochondria generate ATP.")).toBeTruthy();
   });
 
   it("displays API errors when submission is rejected", async () => {

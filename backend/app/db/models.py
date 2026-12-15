@@ -342,14 +342,45 @@ class Lesson(SQLModel, table=True):
 # ---------------------------------------------------------------------------
 class Quiz(SQLModel, table=True):
     __tablename__ = "quizzes"
+    __table_args__ = (
+        Index(
+            "uq_lesson_practice_quiz",
+            "lesson_id",
+            unique=True,
+            postgresql_where=text("assessment_kind = 'lesson_practice'"),
+            sqlite_where=text("assessment_kind = 'lesson_practice'"),
+        ),
+        Index(
+            "uq_module_checkpoint_version",
+            "source_module_id",
+            "formative_version",
+            unique=True,
+            # Published checkpoints only: drafts all carry version 1 until
+            # they are published and numbered.
+            postgresql_where=text("assessment_kind = 'module_checkpoint' AND status = 'published'"),
+            sqlite_where=text("assessment_kind = 'module_checkpoint' AND status = 'published'"),
+        ),
+    )
 
     id: str = Field(primary_key=True)
     lesson_id: str = Field(foreign_key="lessons.id", index=True)
+    source_lesson_ids: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(
+            JSON,
+            nullable=False,
+            # Portable literal: works on Postgres and on the SQLite test DB.
+            server_default=text("'[]'"),
+        ),
+    )
+    source_module_id: str | None = None
     class_id: str = Field(foreign_key="classes.id", index=True)
     subject_id: str = Field(foreign_key="subjects.id", index=True)
     teacher_id: str = Field(foreign_key="users.uid", index=True)
 
     title: str
+    assessment_kind: str = Field(default="official", index=True)
+    formative_version: int = Field(default=1, ge=1)
     description: str | None = None
     student_instructions: str | None = None
     delivery_mode: str = Field(default="assignment")  # "assignment" | "realtime"

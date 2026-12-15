@@ -77,12 +77,19 @@ class GradingApiTest(unittest.TestCase):
                          published_title="Quiz 1", questions=[tf, tf], status="published", target_class_id="7a",
                          published_grade_level="7", published_section="A", opening_at=PAST - timedelta(days=1),
                          closing_at=PAST, created_at=NOW),
+                    Quiz(id="practice", lesson_id="l1", class_id="7a", subject_id="sci", teacher_id="t1",
+                         title="Practice", questions=[tf, tf], status="published", target_class_id="7a",
+                         assessment_kind="lesson_practice", closing_at=PAST, created_at=NOW),
+                    Quiz(id="checkpoint", lesson_id="l1", class_id="7a", subject_id="sci", teacher_id="t1",
+                         title="Checkpoint", questions=[tf, tf], status="published", target_class_id="7a",
+                         assessment_kind="module_checkpoint", source_module_id="module-1",
+                         formative_version=1, closing_at=PAST, created_at=NOW),
                 ]
             )
             s.commit()
             s.add_all(
                 [ActivitySection(activity_id=a, class_id="7a") for a in ("act-due", "act-later", "act-draft")]
-                + [QuizSection(quiz_id="quiz", class_id="7a")]
+                + [QuizSection(quiz_id=q, class_id="7a") for q in ("quiz", "practice", "checkpoint")]
                 + [
                     ActivitySubmission(id="s-ana", activity_id="act-due", student_uid="ana", class_id="7a",
                                        submitted_at=PAST - timedelta(hours=2), score=40, graded_at=NOW, graded_by="t1"),
@@ -91,6 +98,12 @@ class GradingApiTest(unittest.TestCase):
                     QuizAttempt(id="qa-ana", quiz_id="quiz", student_uid="ana", attempt_number=1,
                                 answers=[{"question_id": 0, "answer": True}, {"question_id": 1, "answer": True}],
                                 submitted_at=PAST - timedelta(hours=3)),
+                    QuizAttempt(id="qa-practice-ana", quiz_id="practice", student_uid="ana", attempt_number=1,
+                                answers=[{"question_id": 0, "answer": False}, {"question_id": 1, "answer": False}],
+                                score=0, max_score=2, submitted_at=PAST - timedelta(hours=2)),
+                    QuizAttempt(id="qa-checkpoint-ana", quiz_id="checkpoint", student_uid="ana", attempt_number=1,
+                                answers=[{"question_id": 0, "answer": False}, {"question_id": 1, "answer": False}],
+                                score=0, max_score=2, submitted_at=PAST - timedelta(hours=1)),
                 ]
             )
             s.commit()

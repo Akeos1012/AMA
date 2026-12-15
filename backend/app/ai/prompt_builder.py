@@ -1,6 +1,9 @@
 from typing import Any
 
-from app.extraction.lesson_text import ExtractedLessonContent, evidence_id_for_passage
+from app.extraction.lesson_text import (
+    ExtractedLessonContent,
+    evidence_id_for_extracted_passage,
+)
 from app.models.generation import QUESTION_TYPES, QuizGenerationRequest
 
 SYSTEM_PROMPT = """You are an expert assessment generator for an accredited academic Learning Management System.
@@ -36,8 +39,16 @@ def build_quiz_prompt(
     # Format passages with block markers for exact evidence citing
     annotated_passages: list[str] = []
     for passage in lesson.passages:
-        evidence_id = evidence_id_for_passage(lesson.lesson_id, passage.block_index)
-        prefix = f"[Evidence ID: {evidence_id}] [Block {passage.block_index}]"
+        evidence_id = evidence_id_for_extracted_passage(lesson, passage)
+        source = (
+            f"[Source lesson: {passage.source_lesson_title}] "
+            if passage.source_lesson_title
+            else ""
+        )
+        prefix = (
+            f"{source}[Evidence ID: {evidence_id}] "
+            f"[Block {passage.block_index}]"
+        )
         annotated_passages.append(f"{prefix} {passage.text}")
     lesson_body = "\n\n".join(annotated_passages)
 

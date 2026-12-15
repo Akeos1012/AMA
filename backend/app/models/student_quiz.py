@@ -22,6 +22,7 @@ class StudentMultipleChoiceQuestion(BaseModel):
     id: int = Field(ge=0)
     type: Literal["multiple_choice"]
     prompt: NonEmptyText
+    points: int = Field(default=1, ge=1, le=1000)
     options: list[NonEmptyText] = Field(min_length=4, max_length=4)
 
 
@@ -31,6 +32,7 @@ class StudentTrueFalseQuestion(BaseModel):
     id: int = Field(ge=0)
     type: Literal["true_false"]
     prompt: NonEmptyText
+    points: int = Field(default=1, ge=1, le=1000)
 
 
 class StudentIdentificationQuestion(BaseModel):
@@ -39,6 +41,7 @@ class StudentIdentificationQuestion(BaseModel):
     id: int = Field(ge=0)
     type: Literal["identification"]
     prompt: NonEmptyText
+    points: int = Field(default=1, ge=1, le=1000)
 
 
 class StudentEssayQuestion(BaseModel):
@@ -47,6 +50,7 @@ class StudentEssayQuestion(BaseModel):
     id: int = Field(ge=0)
     type: Literal["essay"]
     prompt: NonEmptyText
+    points: int = Field(default=1, ge=1, le=1000)
 
 
 StudentQuizQuestion = Annotated[
@@ -66,6 +70,9 @@ class StudentQuizResponse(BaseModel):
     id: NonEmptyText
     lesson_id: NonEmptyText
     subject_id: NonEmptyText
+    assessment_kind: Literal["official", "lesson_practice", "module_checkpoint"] = "official"
+    source_module_id: NonEmptyText | None = None
+    formative_version: int = Field(default=1, ge=1)
     title: NonEmptyText
     description: str | None = None
     student_instructions: str | None = None
@@ -87,6 +94,9 @@ class StudentQuizListResponse(BaseModel):
 
     id: NonEmptyText
     title: NonEmptyText
+    assessment_kind: Literal["official", "lesson_practice", "module_checkpoint"] = "official"
+    source_module_id: NonEmptyText | None = None
+    formative_version: int = Field(default=1, ge=1)
     description: str | None = None
     student_instructions: str | None = None
     time_limit_minutes: int | None = Field(default=None, ge=1)
@@ -98,6 +108,7 @@ class StudentQuizListResponse(BaseModel):
     status: Literal["scheduled", "open", "closed", "answered"]
     attempts_used: int = Field(default=0, ge=0)
     attempts_remaining: int = Field(default=0, ge=0)
+    unlimited_attempts: bool = False
     has_in_progress_attempt: bool = False
     results_released: bool = False
 
@@ -136,3 +147,10 @@ class StudentQuizSubmissionResponse(BaseModel):
     status: Literal["answered"]
     attempt_id: NonEmptyText | None = None
     attempt_number: int = Field(default=1, ge=1)
+
+
+class LessonPracticeStartResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    quiz_id: NonEmptyText
+    version: int = Field(ge=1)

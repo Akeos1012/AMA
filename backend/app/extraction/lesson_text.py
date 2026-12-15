@@ -18,6 +18,8 @@ class ExtractedPassage(BaseModel):
     block_type: str
     heading_level: int | None = None
     text: str
+    source_lesson_id: str | None = None
+    source_lesson_title: str | None = None
 
 
 class ExtractedLessonContent(BaseModel):
@@ -31,9 +33,16 @@ class ExtractedLessonContent(BaseModel):
     full_text: str
     word_count: int
 
-    def get_passage_by_index(self, index: int) -> ExtractedPassage | None:
+    def get_passage_by_index(
+        self,
+        index: int,
+        source_lesson_id: str | None = None,
+    ) -> ExtractedPassage | None:
         for passage in self.passages:
-            if passage.block_index == index:
+            if passage.block_index == index and (
+                source_lesson_id is None
+                or passage.source_lesson_id == source_lesson_id
+            ):
                 return passage
         return None
 
@@ -41,6 +50,59 @@ class ExtractedLessonContent(BaseModel):
 def evidence_id_for_passage(lesson_id: str, block_index: int) -> str:
     """Return a deterministic evidence ID scoped to one extracted lesson."""
     return f"lesson:{lesson_id}:block:{block_index}"
+
+
+def evidence_id_for_extracted_passage(
+    lesson: ExtractedLessonContent,
+    passage: ExtractedPassage,
+) -> str:
+    return evidence_id_for_passage(
+        passage.source_lesson_id or lesson.lesson_id,
+        passage.block_index,
+    )
+
+
+def combine_extracted_lessons(
+    lessons: list[ExtractedLessonContent],
+    *,
+    title: str | None = None,
+) -> ExtractedLessonContent:
+    if not lessons:
+        raise ValueError("At least one lesson is required.")
+
+    passages: list[ExtractedPassage] = []
+    objectives: list[str] = []
+    topics: list[str] = []
+    full_text_parts: list[str] = []
+
+    for lesson in lessons:
+        if lesson.topic and lesson.topic not in topics:
+            topics.append(lesson.topic)
+        for objective in lesson.learning_objectives:
+            if objective not in objectives:
+                objectives.append(objective)
+        for passage in lesson.passages:
+            passages.append(
+                passage.model_copy(
+                    update={
+                        "source_lesson_id": lesson.lesson_id,
+                        "source_lesson_title": lesson.title,
+                    }
+                )
+            )
+        full_text_parts.append(
+            f"Lesson: {lesson.title}\n{lesson.full_text}"
+        )
+
+    return ExtractedLessonContent(
+        lesson_id=lessons[0].lesson_id,
+        title=title or (lessons[0].title if len(lessons) == 1 else "Selected lessons"),
+        topic=" / ".join(topics) or "Selected lessons",
+        learning_objectives=objectives,
+        passages=passages,
+        full_text="\n\n".join(full_text_parts),
+        word_count=sum(lesson.word_count for lesson in lessons),
+    )
 
 
 def extract_lesson_text(
