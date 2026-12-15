@@ -17,9 +17,11 @@ export default function TeacherCalendar() {
     let active = true;
     (async () => {
       try {
-        const [quizzes, classes] = await Promise.all([
+        const [quizzes, classes, activities] = await Promise.all([
           fetchJson(user, "/api/quizzes/published"),
           fetchJson(user, "/api/teacher/classes?include_students=false"),
+          // Activities are extra; the calendar still works without them.
+          fetchJson(user, "/api/activities").catch(() => []),
         ]);
         const sectionName = (id) => {
           const schoolClass = classes.find((item) => item.id === id);
@@ -37,6 +39,19 @@ export default function TeacherCalendar() {
             quiz.closing_at && { id: quiz.id, title, at: quiz.closing_at, kind: "due", detail, href: "/teacher/quizzes" },
           ].filter(Boolean);
         });
+        activities
+          .filter((activity) => activity.status === "published" && activity.due_at)
+          .forEach((activity) => {
+            const sections = activity.class_ids.map(sectionName).filter(Boolean).join(", ");
+            next.push({
+              id: activity.id,
+              title: activity.title,
+              at: activity.due_at,
+              kind: "due",
+              detail: `Activity${sections ? ` · ${sections}` : ""}`,
+              href: "/teacher/activities",
+            });
+          });
         if (active) {
           setEvents(next);
           setError("");
@@ -58,7 +73,7 @@ export default function TeacherCalendar() {
       role="teacher"
       pageClassName="page-teacher-calendar"
       title="Calendar"
-      description="Opening and due dates of everything you have published."
+      description="Opening and due dates of your published quizzes and activities."
     >
       <section className="teacher-portal-panel">
         {status === "error" ? (
@@ -68,7 +83,7 @@ export default function TeacherCalendar() {
         ) : error ? (
           <p className="teacher-portal-notice error" role="alert">{error}</p>
         ) : (
-          <ActivityCalendar events={events} emptyMessage="No published quizzes are due soon." />
+          <ActivityCalendar events={events} emptyMessage="Nothing you published is due soon." />
         )}
       </section>
     </PortalLayout>

@@ -14,7 +14,7 @@ from app.models.attendance import (
     AttendanceSaveRequest,
     AttendanceSummaryResponse,
 )
-from app.services import attendance_service
+from app.services import attendance_service, grading_service
 from app.services.lesson_access_service import validate_active_account
 
 router = APIRouter()
@@ -87,3 +87,49 @@ def read_faculty_profile(
         # Lets the Password page explain Google-only accounts.
         "sign_in_provider": (decoded_token.get("firebase") or {}).get("sign_in_provider"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Grade Setup, Grading Sheet, Reports (compliance)
+# ---------------------------------------------------------------------------
+@router.get("/teacher/grading/setup", response_model=grading_service.GradeSetupResponse)
+def read_grade_setup(
+    class_id: str,
+    subject_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> grading_service.GradeSetupResponse:
+    teacher_uid = require_teacher(decoded_token, session)
+    return grading_service.get_setup(session, teacher_uid, class_id, subject_id)
+
+
+@router.put("/teacher/grading/setup", response_model=grading_service.GradeSetupResponse)
+def save_grade_setup(
+    request: grading_service.GradeSetupSaveRequest,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> grading_service.GradeSetupResponse:
+    teacher_uid = require_teacher(decoded_token, session)
+    return grading_service.save_setup(session, teacher_uid, request)
+
+
+@router.get("/teacher/grading/sheet", response_model=grading_service.GradingSheetResponse)
+def read_grading_sheet(
+    class_id: str,
+    subject_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> grading_service.GradingSheetResponse:
+    teacher_uid = require_teacher(decoded_token, session)
+    return grading_service.grading_sheet(session, teacher_uid, class_id, subject_id)
+
+
+@router.get("/teacher/reports/compliance", response_model=grading_service.ComplianceResponse)
+def read_compliance_report(
+    class_id: str,
+    subject_id: str,
+    decoded_token: dict[str, Any] = Depends(verify_firebase_token),
+    session: Session = Depends(get_session),
+) -> grading_service.ComplianceResponse:
+    teacher_uid = require_teacher(decoded_token, session)
+    return grading_service.compliance_report(session, teacher_uid, class_id, subject_id)

@@ -1,0 +1,319 @@
+/* Activities (#32) — shared by the teacher and student pages. */
+.activity-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.activity-form {
+  display: grid;
+  gap: 14px;
+}
+
+.activity-form textarea,
+.activity-grade textarea,
+.activity-submit textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+  resize: vertical;
+}
+
+.activity-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.activity-attachments {
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+}
+
+.activity-file-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.activity-file-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-brand-dark, #7a0019);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.activity-list {
+  display: grid;
+  gap: 12px;
+}
+
+.activity-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+}
+
+.activity-card h4 {
+  margin: 0 0 4px;
+}
+
+.activity-card p {
+  margin: 2px 0;
+}
+
+.activity-status-badge,
+.activity-state {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: capitalize;
+  background: #eef0f3;
+  color: #3d4552;
+}
+
+.activity-status-badge.published,
+.activity-state.submitted,
+.activity-state.graded {
+  background: #e8f5ec;
+  color: #1d5e33;
+}
+
+.activity-state.late,
+.activity-state.open {
+  background: #fff4e0;
+  color: #7a4b00;
+}
+
+.activity-state.missing,
+.activity-state.closed {
+  background: #fdecea;
+  color: #8a1c12;
+}
+
+.activity-delete-button {
+  padding: 8px 12px;
+  border: 1px solid #c0392b;
+  border-radius: 6px;
+  background: transparent;
+  color: #c0392b;
+  font: inherit;
+  cursor: pointer;
+}
+
+.activity-delete-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.activity-answer {
+  max-width: 420px;
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+}
+
+.activity-grade {
+  display: grid;
+  gap: 6px;
+  min-width: 200px;
+}
+
+.activity-grade input {
+  width: 80px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.activity-grade-error {
+  color: #8a1c12;
+  font-size: 0.85rem;
+}
+
+.activity-grade-saved {
+  color: #1d5e33;
+  font-size: 0.85rem;
+}
+
+.activity-roster td {
+  vertical-align: top;
+}
+
+.activity-submit {
+  display: grid;
+  gap: 12px;
+}
+
+.activity-instructions {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Grading Sheet and Reports */
+.grading-sheet-table th,
+.grading-sheet-table td {
+  white-space: nowrap;
+}
+
+.grade-cell.missing {
+  color: #8a1c12;
+}
+
+.grade-cell.pending,
+.grade-cell.submitted,
+.grade-cell.late {
+  color: var(--color-muted);
+  font-style: italic;
+}
+
+.compliance-detail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+
+.compliance-detail h4 {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.compliance-detail h5 {
+  margin: 0 0 6px;
+}
+
+.compliance-detail ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+/* SpeedGrader (#33) */
+.speedgrader-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 16px;
+  align-items: start;
+}
+
+.speedgrader-work {
+  display: grid;
+  gap: 10px;
+  min-height: 420px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: #fafafa;
+}
+
+.speedgrader-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.speedgrader-file-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.speedgrader-pdf {
+  width: 100%;
+  height: 70vh;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.speedgrader-image {
+  max-width: 100%;
+  max-height: 70vh;
+  justify-self: center;
+  border-radius: 6px;
+}
+
+.speedgrader-text {
+  max-height: 70vh;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: #ffffff;
+  white-space: pre-wrap;
+}
+
+.speedgrader-panel {
+  position: sticky;
+  top: 12px;
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+
+.speedgrader-nav {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 6px;
+}
+
+.speedgrader-nav select {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+@media (max-width: 960px) {
+  .speedgrader-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .speedgrader-panel {
+    position: static;
+    order: -1;
+  }
+}

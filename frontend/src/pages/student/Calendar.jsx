@@ -17,7 +17,10 @@ export default function StudentCalendar() {
     let active = true;
     (async () => {
       try {
-        const quizzes = await fetchJson(user, "/api/student/quizzes");
+        const [quizzes, activities] = await Promise.all([
+          fetchJson(user, "/api/student/quizzes"),
+          fetchJson(user, "/api/student/activities").catch(() => []),
+        ]);
         const next = quizzes.flatMap((quiz) => {
           const detail = quiz.status === "answered" ? "Quiz · answered" : "Quiz";
           return [
@@ -25,6 +28,18 @@ export default function StudentCalendar() {
             quiz.closing_at && { id: quiz.id, title: quiz.title, at: quiz.closing_at, kind: "due", detail, href: "/student/quizzes" },
           ].filter(Boolean);
         });
+        activities
+          .filter((activity) => activity.due_at)
+          .forEach((activity) => {
+            next.push({
+              id: activity.id,
+              title: activity.title,
+              at: activity.due_at,
+              kind: "due",
+              detail: `Activity · ${activity.state === "graded" ? "graded" : activity.submission ? "submitted" : "to do"}`,
+              href: "/student/activities",
+            });
+          });
         if (active) {
           setEvents(next);
           setError("");
@@ -46,7 +61,7 @@ export default function StudentCalendar() {
       role="student"
       pageClassName="page-student-calendar"
       title="Calendar"
-      description="When your quizzes open and when they are due."
+      description="When your quizzes and activities are due."
     >
       <section className="teacher-portal-panel">
         {status === "error" ? (

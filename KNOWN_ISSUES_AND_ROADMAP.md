@@ -39,20 +39,20 @@ _Checked December 15, 2026, against the code on `main`. `[x]` = done, `[ ]` = st
 - [ ] 22. Add login options through Gmail and other providers.
   - Built but turned off: the button is commented out in `SignInForm.jsx` until the school domain and the Firebase Google provider are set up. To turn on: uncomment it, set `VITE_GOOGLE_LOGIN_DOMAIN` (frontend) and `ALLOWED_GOOGLE_DOMAINS` (backend), and enable Google in Firebase Authentication.
 - [x] 23. Add schedules under My Classes.
-- [ ] 24. Add a teacher sidebar containing:
+- [x] 24. Add a teacher sidebar containing:
   - [x] Dashboard
   - [x] HRIS _(student attendance per class, subject and day, with a summary)_
   - [x] Advisory Class
   - [x] Faculty Load _(subjects, sections, weekly schedule, hours per week)_
   - [x] Class List
-  - [ ] Grading Sheet
+  - [x] Grading Sheet _(class record, WW/PT/QA percentages, initial and DepEd transmuted grade, CSV download)_
   - [x] Faculty Profile _(read-only; the admin edits it)_
   - [x] Password
-  - [ ] Grade Setup
+  - [x] Grade Setup _(weights per class + subject with DepEd presets; which component each quiz/activity counts toward)_
 - [x] 25. Add a student list under My Classes, accessible through a button that opens a modal.
   - "View student list" button opens a searchable, alphabetical list.
 - [x] 26. Add a calendar providing an overview of all posted activities.
-  - Teacher and student calendars show when published quizzes open and are due. Activities will appear once #32 exists.
+  - Teacher and student calendars show when published quizzes open and are due, and activity due dates.
 - [ ] 27. Add Canvas-style in-app chat under Course → People → Chat.
 
 ### Student side
@@ -67,11 +67,14 @@ _Checked December 15, 2026, against the code on `main`. `[x]` = done, `[ ]` = st
 
 ### Reports and grading
 
-- [ ] 31. Fix reports to show students who complied and did not comply.
-  - Done: submitted / not submitted per quiz. To do: the Reports page.
-- [ ] 32. Add an activity-viewing workflow where students can open posted activities.
-- [ ] 33. Add a SpeedGrader-style checking interface on the right side.
-- [ ] 34. Display uploaded student files in the grading interface for teacher checking.
+- [x] 31. Fix reports to show students who complied and did not comply.
+  - Reports page: per class + subject, complied / did not comply / not yet due for every quiz and activity, the names in each group, and missing work per student.
+- [x] 32. Add an activity-viewing workflow where students can open posted activities.
+  - Teacher → Activities: instructions, attachments, due date, points, late policy, sections, module. Student → Activities: open, download attachments, turn in text and files, see score and feedback.
+- [x] 33. Add a SpeedGrader-style checking interface on the right side.
+  - Student's work on the left with inline PDF / image / text preview; student navigation, score, feedback and "Save & next" on the right.
+- [x] 34. Display uploaded student files in the grading interface for teacher checking.
+  - Submissions list shows each student's answer and files (download), status (missing / submitted / late / graded), and score + feedback.
 
 ## Done on December 15, 2026 (not in the original list)
 

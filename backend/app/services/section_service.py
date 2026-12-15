@@ -10,7 +10,7 @@ from typing import Iterable
 from fastapi import HTTPException
 from sqlmodel import Session, select
 
-from app.db.models import LessonSection, ModuleSection, QuizSection
+from app.db.models import ActivitySection, LessonSection, ModuleSection, QuizSection
 from app.services.lesson_access_service import teacher_can_manage_lesson
 from app.validation.lesson_validation import validate_document_id
 
@@ -20,6 +20,7 @@ _TABLES = {
     "module": (ModuleSection, "module_id"),
     "lesson": (LessonSection, "lesson_id"),
     "quiz": (QuizSection, "quiz_id"),
+    "activity": (ActivitySection, "activity_id"),
 }
 
 

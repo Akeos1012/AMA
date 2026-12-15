@@ -140,6 +140,104 @@ class ClassMembership(SQLModel, table=True):
 
 
 # ---------------------------------------------------------------------------
+# activities (#32): teacher-posted work that students submit text/files for
+# ---------------------------------------------------------------------------
+class Activity(SQLModel, table=True):
+    __tablename__ = "activities"
+
+    id: str = Field(primary_key=True)
+    teacher_id: str = Field(foreign_key="users.uid", index=True)
+    subject_id: str = Field(foreign_key="subjects.id", index=True)
+    class_id: str = Field(foreign_key="classes.id", index=True)  # primary section
+    module_id: str | None = Field(default=None, foreign_key="lesson_modules.id", index=True)
+    title: str
+    instructions: str | None = None
+    due_at: datetime | None = Field(default=None, index=True)
+    points: int = Field(default=100)
+    allow_late_submissions: bool = Field(default=False)
+    status: str = Field(default="draft", index=True)  # "draft" | "published"
+    published_at: datetime | None = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime | None = None
+
+
+class ActivitySection(SQLModel, table=True):
+    __tablename__ = "activity_sections"
+
+    activity_id: str = Field(foreign_key="activities.id", primary_key=True)
+    class_id: str = Field(foreign_key="classes.id", primary_key=True, index=True)
+
+
+class ActivitySubmission(SQLModel, table=True):
+    __tablename__ = "activity_submissions"
+    __table_args__ = (
+        UniqueConstraint("activity_id", "student_uid", name="uq_submission_activity_student"),
+    )
+
+    id: str = Field(primary_key=True)
+    activity_id: str = Field(foreign_key="activities.id", index=True)
+    student_uid: str = Field(foreign_key="users.uid", index=True)
+    class_id: str = Field(foreign_key="classes.id")  # the student's section
+    text_response: str | None = None
+    submitted_at: datetime
+    updated_at: datetime | None = None
+    score: float | None = None
+    feedback: str | None = None
+    graded_at: datetime | None = None
+    graded_by: str | None = Field(default=None, foreign_key="users.uid")
+
+
+class ActivityFile(SQLModel, table=True):
+    """A stored upload: a teacher attachment (submission_id is None) or a
+    file in a student's submission. The bytes live on disk under
+    storage_key; nothing user-supplied is used as a path."""
+
+    __tablename__ = "activity_files"
+
+    id: str = Field(primary_key=True)
+    activity_id: str = Field(foreign_key="activities.id", index=True)
+    submission_id: str | None = Field(
+        default=None, foreign_key="activity_submissions.id", index=True
+    )
+    uploaded_by: str = Field(foreign_key="users.uid")
+    original_name: str
+    content_type: str
+    size_bytes: int
+    storage_key: str = Field(unique=True)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ---------------------------------------------------------------------------
+# Grade Setup: DepEd-style component weights per class + subject, and which
+# component (Written Works / Performance Tasks / Quarterly Assessment) each
+# quiz or activity counts toward.
+# ---------------------------------------------------------------------------
+class GradeSetup(SQLModel, table=True):
+    __tablename__ = "grade_setups"
+    __table_args__ = (
+        UniqueConstraint("class_id", "subject_id", name="uq_grade_setup_class_subject"),
+    )
+
+    id: str = Field(primary_key=True)
+    class_id: str = Field(foreign_key="classes.id", index=True)
+    subject_id: str = Field(foreign_key="subjects.id", index=True)
+    written_works_weight: int = Field(default=30)
+    performance_tasks_weight: int = Field(default=50)
+    quarterly_assessment_weight: int = Field(default=20)
+    updated_by: str = Field(foreign_key="users.uid")
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class GradeItemComponent(SQLModel, table=True):
+    __tablename__ = "grade_item_components"
+
+    item_type: str = Field(primary_key=True)  # "quiz" | "activity"
+    item_id: str = Field(primary_key=True)
+    component: str  # "ww" | "pt" | "qa"
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ---------------------------------------------------------------------------
 # attendance_records
 # ---------------------------------------------------------------------------
 # One row per student, per class + subject, per school day, written by the
