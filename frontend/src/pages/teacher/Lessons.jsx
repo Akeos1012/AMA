@@ -23,6 +23,15 @@ import {
 import "./Lessons.css";
 
 const EMPTY_CONTENT_BLOCKS = [{ type: "paragraph", text: "" }];
+const MAX_LEARNING_OBJECTIVES = 10;
+const MAX_LEARNING_OBJECTIVE_LENGTH = 500;
+
+function parseLearningObjectives(value) {
+  return value
+    .split(/\r?\n/)
+    .map((objective) => objective.trim())
+    .filter(Boolean);
+}
 
 function validateLessonForPublication(lesson, authorizedPairs) {
   if (!lesson.title?.trim()) return "Add a lesson title before publishing.";
@@ -149,6 +158,7 @@ export default function TeacherLessons() {
   const [initialFormValues, setInitialFormValues] = useState(null);
   const [title, setTitle] = useState("");
   const [topic, setTopic] = useState("");
+  const [learningObjectives, setLearningObjectives] = useState("");
   // Selected sections; the first one is the lesson's primary section.
   const [classIds, setClassIds] = useState([]);
   const classId = classIds[0] ?? "";
@@ -182,7 +192,15 @@ export default function TeacherLessons() {
   const [busyModuleId, setBusyModuleId] = useState("");
   const publicationInFlight = useRef(false);
   const teachingPairs = useMemo(() => authorizedTeachingPairs(classes), [classes]);
-  const currentFormValues = { title, topic, classIds, subjectId, moduleId, blocks };
+  const currentFormValues = {
+    title,
+    topic,
+    learningObjectives,
+    classIds,
+    subjectId,
+    moduleId,
+    blocks,
+  };
   const isFormDirty =
     Boolean(formMode) &&
     initialFormValues !== null &&
@@ -334,6 +352,7 @@ export default function TeacherLessons() {
     setInitialFormValues(null);
     setTitle("");
     setTopic("");
+    setLearningObjectives("");
     setClassIds([]);
     setSubjectId("");
     setModuleId("");
@@ -379,6 +398,7 @@ export default function TeacherLessons() {
     const newValues = {
       title: "",
       topic: "",
+      learningObjectives: "",
       classIds: nextClassIds,
       subjectId: nextSubjectId,
       moduleId: module?.id ?? "",
@@ -406,6 +426,7 @@ export default function TeacherLessons() {
       JSON.stringify({
         title: lesson.title,
         topic: lesson.topic,
+        learningObjectives: (lesson.learning_objectives ?? []).join("\n"),
         classIds: editClassIds,
         subjectId: lesson.subject_id,
         moduleId: lesson.module_id ?? "",
@@ -417,6 +438,7 @@ export default function TeacherLessons() {
     setEditingLessonId(lesson.id);
     setTitle(lesson.title);
     setTopic(lesson.topic);
+    setLearningObjectives((lesson.learning_objectives ?? []).join("\n"));
     setClassIds(editClassIds);
     setSubjectId(lesson.subject_id);
     setModuleId(lesson.module_id ?? "");
@@ -435,6 +457,7 @@ export default function TeacherLessons() {
   };
 
   const changeSubject = (nextSubjectId) => {
+    if (nextSubjectId !== subjectId) setLearningObjectives("");
     setSubjectId(nextSubjectId);
     // Modules and sections are per subject, so keep only what still fits.
     setModuleId("");
@@ -584,6 +607,12 @@ export default function TeacherLessons() {
     const errors = {};
     if (!title.trim()) errors.title = "Enter a lesson title.";
     if (!topic.trim()) errors.topic = "Enter a lesson topic.";
+    const objectives = parseLearningObjectives(learningObjectives);
+    if (objectives.length > MAX_LEARNING_OBJECTIVES) {
+      errors.learning_objectives = `Enter no more than ${MAX_LEARNING_OBJECTIVES} learning objectives.`;
+    } else if (objectives.some((objective) => objective.length > MAX_LEARNING_OBJECTIVE_LENGTH)) {
+      errors.learning_objectives = `Each learning objective must be ${MAX_LEARNING_OBJECTIVE_LENGTH} characters or fewer.`;
+    }
     if (!classIds.length) errors.class_id = "Select at least one section.";
     if (!subjectId) errors.subject_id = "Select an authorized subject.";
     const invalidBlockIndex = blocks.findIndex((block, index) => blockError(block, index));
@@ -640,6 +669,7 @@ export default function TeacherLessons() {
     const payload = {
       title: title.trim(),
       topic: topic.trim(),
+      learning_objectives: parseLearningObjectives(learningObjectives),
       class_id: classIds[0],
       class_ids: classIds,
       subject_id: subjectId,
@@ -1171,6 +1201,7 @@ export default function TeacherLessons() {
             <LessonPreview
               title={title}
               topic={topic}
+              learningObjectives={parseLearningObjectives(learningObjectives)}
               blocks={blocks}
               isEditing={formMode === "edit"}
               savedStatus={
@@ -1204,6 +1235,31 @@ export default function TeacherLessons() {
                   onChange={(event) => setTopic(event.target.value)}
                 />
                 {fieldErrors.topic && <span className="lesson-field-error">{fieldErrors.topic}</span>}
+              </label>
+              <label className="lesson-form-field lesson-learning-objectives-field">
+                Learning objectives (one per line)
+                <textarea
+                  aria-label="Lesson learning objectives"
+                  aria-invalid={Boolean(fieldErrors.learning_objectives)}
+                  rows={4}
+                  maxLength={MAX_LEARNING_OBJECTIVES * (MAX_LEARNING_OBJECTIVE_LENGTH + 1)}
+                  value={learningObjectives}
+                  onChange={(event) => setLearningObjectives(event.target.value)}
+                  placeholder="Add the learning objectives for this grade and subject."
+                />
+                <span className="lesson-field-help">
+                  Use the relevant official DepEd curriculum guide; the objectives guide quiz coverage, while lesson content remains the factual source.{" "}
+                  <a
+                    href="https://deped.gov.ph/revised-k-to-10-curriculum/"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open DepEd K-10 curriculum guides
+                  </a>
+                </span>
+                {fieldErrors.learning_objectives && (
+                  <span className="lesson-field-error">{fieldErrors.learning_objectives}</span>
+                )}
               </label>
               <label className="lesson-form-field">
                 Subject
@@ -1243,6 +1299,9 @@ export default function TeacherLessons() {
                 options={lessonSectionOptions}
                 value={classIds}
                 onChange={(next) => {
+                  if (JSON.stringify(next) !== JSON.stringify(classIds)) {
+                    setLearningObjectives("");
+                  }
                   setClassIds(next);
                   setFieldErrors((current) => ({ ...current, class_id: "" }));
                 }}

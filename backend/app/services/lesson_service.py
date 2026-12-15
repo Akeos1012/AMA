@@ -126,6 +126,7 @@ def create_lesson(
         module_id=data.module_id,
         title=data.title,
         topic=data.topic,
+        learning_objectives=data.learning_objectives,
         status="draft",
         content=data.content.model_dump(),
         published_at=None,

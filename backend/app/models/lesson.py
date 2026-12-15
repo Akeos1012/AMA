@@ -14,6 +14,10 @@ NonEmptyText = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, strict=True),
 ]
+LearningObjectiveText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=500, strict=True),
+]
 HeadingLevel = Annotated[int, Field(strict=True, ge=1, le=3)]
 LessonStatus = Literal["draft", "published"]
 
@@ -156,6 +160,9 @@ class LessonCreateRequest(BaseModel):
 
     title: NonEmptyText
     topic: NonEmptyText
+    learning_objectives: list[LearningObjectiveText] = Field(
+        default_factory=list, max_length=10
+    )
     subject_id: NonEmptyText
     class_id: NonEmptyText
     # All sections the lesson is published to; class_id is the primary one.
@@ -178,6 +185,9 @@ class LessonUpdateRequest(BaseModel):
 
     title: NonEmptyText | None = None
     topic: NonEmptyText | None = None
+    learning_objectives: list[LearningObjectiveText] = Field(
+        default_factory=list, max_length=10
+    )
     subject_id: NonEmptyText | None = None
     class_id: NonEmptyText
     class_ids: list[NonEmptyText] | None = None
@@ -204,6 +214,9 @@ class LessonResponse(BaseModel):
     id: NonEmptyText
     title: NonEmptyText
     topic: NonEmptyText
+    learning_objectives: list[LearningObjectiveText] = Field(
+        default_factory=list, max_length=10
+    )
     subject_id: NonEmptyText
     class_id: NonEmptyText
     teacher_id: NonEmptyText

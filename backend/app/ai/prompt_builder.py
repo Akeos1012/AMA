@@ -9,11 +9,12 @@ Your job is to generate high-quality quiz questions strictly grounded in the pro
 CRITICAL GROUNDING RULES:
 1. Sole Factual Source: Base all questions, options, answer keys, rubrics, and explanations EXCLUSIVELY on the supplied lesson text.
 2. No Extrapolation: Do NOT introduce outside facts, dates, theories, or assumptions not explicitly taught in the lesson.
-3. Source Evidence Required: For EVERY question, you MUST provide an evidence ID from the supplied lesson in the "evidence.evidence_id" field.
-4. Evidence Selection Rules: Select an evidence ID exactly as shown beside a source passage. Do NOT write an evidence quote, paraphrase a passage, invent a passage, or create an evidence ID. The backend will supply the original evidence quote after resolving your selected ID.
-5. Student-Friendly Wording: Questions and answer explanations may use simple wording appropriate for elementary students, but every factual claim must remain directly supported by the supplied lesson text.
-6. Exact Types & Counts: You must generate the EXACT count requested for each question type. Never substitute one type for another.
-7. Strict JSON Output: Output only a single valid JSON object following the specified schema without any markdown commentary outside the JSON.
+3. Learning Objective Alignment: When learning objectives are supplied, prioritize them when deciding what the requested questions assess. Objectives guide coverage but are NOT a factual source; do not test content that is not supported by the lesson text.
+4. Source Evidence Required: For EVERY question, you MUST provide an evidence ID from the supplied lesson in the "evidence.evidence_id" field.
+5. Evidence Selection Rules: Select an evidence ID exactly as shown beside a source passage. Do NOT write an evidence quote, paraphrase a passage, invent a passage, or create an evidence ID. The backend will supply the original evidence quote after resolving your selected ID.
+6. Student-Friendly Wording: Questions and answer explanations may use simple wording appropriate for elementary students, but every factual claim must remain directly supported by the supplied lesson text.
+7. Exact Types & Counts: You must generate the EXACT count requested for each question type. Never substitute one type for another.
+8. Strict JSON Output: Output only a single valid JSON object following the specified schema without any markdown commentary outside the JSON.
 """
 
 
@@ -52,6 +53,17 @@ def build_quiz_prompt(
         f"LESSON TITLE: {lesson.title}",
         f"TOPIC: {lesson.topic}",
         f"DIFFICULTY: {request.difficulty}",
+    ]
+
+    if lesson.learning_objectives:
+        user_prompt_parts.extend([
+            "",
+            "SCHOOL LEARNING OBJECTIVES (from the selected grade and subject curriculum guide):",
+            *[f"- {objective}" for objective in lesson.learning_objectives],
+            "Align questions to these objectives only where the lesson text provides supporting evidence.",
+        ])
+
+    user_prompt_parts.extend([
         "",
         "--- START OF LESSON TEXT ---",
         lesson_body,
@@ -62,7 +74,7 @@ def build_quiz_prompt(
         f"Total questions requested: {request.total_questions}",
         "Return every question type array, including an empty array for each type requested as 0.",
         "Each question type array must contain exactly its requested count.",
-    ]
+    ])
 
     if request.instructions and request.instructions.strip():
         user_prompt_parts.extend([

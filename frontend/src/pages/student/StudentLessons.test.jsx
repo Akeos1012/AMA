@@ -46,6 +46,7 @@ const availableLessons = [
 
 const lessonDetail = {
   ...availableLessons[0],
+  learning_objectives: ["Describe the layers of Earth materials."],
   content: {
     blocks: [
       { type: "heading", level: 2, text: "Earth Materials" },
@@ -176,6 +177,7 @@ describe("student lessons", () => {
       .toBeLessThan(reader.textContent.indexOf("Earth materials form layers."));
     expect(reader.textContent.indexOf("Earth materials form layers."))
       .toBeLessThan(reader.textContent.indexOf("Rocks"));
+    expect(screen.getByText("Describe the layers of Earth materials.")).toBeTruthy();
     expect(screen.getByText("Minerals")).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "Back to Lessons" }));

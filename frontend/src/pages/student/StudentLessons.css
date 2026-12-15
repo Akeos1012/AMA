@@ -72,6 +72,28 @@
   overflow-wrap: anywhere;
 }
 
+.page-student-lessons .student-lesson-objectives {
+  margin: 20px 0;
+  padding: 16px;
+  border-left: 3px solid var(--color-brand);
+  background: #fafbfd;
+}
+
+.page-student-lessons .student-lesson-objectives h2 {
+  margin-bottom: 8px;
+  font-size: 17px;
+}
+
+.page-student-lessons .student-lesson-objectives ul {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.page-student-lessons .student-lesson-objectives li {
+  margin-top: 5px;
+  line-height: 1.5;
+}
+
 .page-student-lessons .student-lessons-button,
 .page-student-lessons .student-lessons-back {
   min-height: 40px;

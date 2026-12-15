@@ -4,6 +4,7 @@ import { hasLessonText, lessonWordCount } from "./lessonContent.js";
 export default function LessonPreview({
   title,
   topic,
+  learningObjectives = [],
   blocks,
   isEditing,
   savedStatus,
@@ -28,6 +29,16 @@ export default function LessonPreview({
           <dd>{subjectLabel}</dd>
         </div>
       </dl>
+      {learningObjectives.length > 0 && (
+        <section className="lesson-preview-objectives" aria-labelledby="preview-objectives-heading">
+          <h2 id="preview-objectives-heading">Learning objectives</h2>
+          <ul>
+            {learningObjectives.map((objective, index) => (
+              <li key={`objective-${index}`}>{objective}</li>
+            ))}
+          </ul>
+        </section>
+      )}
       {lessonWordCount(blocks) < 15 && (
         <p className="lesson-notice info" role="note">
           This lesson is below the 15-word quiz-generation minimum. It can still be published, but quiz generation will require more content.

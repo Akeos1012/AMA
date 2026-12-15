@@ -234,6 +234,9 @@ class TestLessonTextExtraction(unittest.TestCase):
             "id": "lesson-bio-1",
             "title": "Cell Structure and Organelles",
             "topic": "Cell Biology",
+            "learning_objectives": [
+                "Identify the roles of the nucleus and mitochondria.",
+            ],
             "content": {
                 "blocks": [
                     {"type": "heading", "level": 1, "text": "Overview of Eukaryotic Cells"},
@@ -256,6 +259,10 @@ class TestLessonTextExtraction(unittest.TestCase):
 
         extracted = extract_lesson_text(lesson_data, min_word_count=15)
         self.assertEqual(extracted.lesson_id, "lesson-bio-1")
+        self.assertEqual(
+            extracted.learning_objectives,
+            ["Identify the roles of the nucleus and mitochondria."],
+        )
         self.assertIn("Lesson Title: Cell Structure and Organelles", extracted.full_text)
         self.assertIn("# Overview of Eukaryotic Cells", extracted.full_text)
         self.assertIn("## Key Organelles", extracted.full_text)
@@ -762,6 +769,29 @@ class TestPromptBuilder(unittest.TestCase):
         self.assertIn('"essay": [{"type": "essay"', user_prompt)
         self.assertIn("empty array for each type requested as 0", user_prompt)
         self.assertIn("TEACHER INSTRUCTIONS / FOCUS:\nFocus on inertia.", user_prompt)
+
+    def test_build_prompt_aligns_to_objectives_without_treating_them_as_evidence(self):
+        self.lesson.learning_objectives = [
+            "Explain how inertia affects an object's motion.",
+            "Identify examples of balanced forces.",
+        ]
+
+        system_instruction, user_prompt = build_quiz_prompt(self.lesson, self.request)
+
+        self.assertIn("Learning Objective Alignment", system_instruction)
+        self.assertIn(
+            "SCHOOL LEARNING OBJECTIVES (from the selected grade and subject curriculum guide):",
+            user_prompt,
+        )
+        self.assertIn("- Explain how inertia affects an object's motion.", user_prompt)
+        self.assertIn(
+            "Align questions to these objectives only where the lesson text provides supporting evidence.",
+            user_prompt,
+        )
+        self.assertNotIn(
+            "[Evidence ID: lesson:lesson-42:block:2] Explain how inertia",
+            user_prompt,
+        )
 
     def test_multiple_choice_prompt_uses_option_index_not_duplicate_answer(self):
         _, user_prompt = build_quiz_prompt(self.lesson, self.request)

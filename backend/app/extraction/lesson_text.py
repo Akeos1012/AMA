@@ -26,6 +26,7 @@ class ExtractedLessonContent(BaseModel):
     lesson_id: str
     title: str
     topic: str
+    learning_objectives: list[str] = Field(default_factory=list)
     passages: list[ExtractedPassage]
     full_text: str
     word_count: int
@@ -60,6 +61,9 @@ def extract_lesson_text(
     )
     title = str(lesson_data.get("title") or "").strip()
     topic = str(lesson_data.get("topic") or "").strip()
+    learning_objectives = lesson_data.get("learning_objectives") or []
+    if not isinstance(learning_objectives, list):
+        raise ValueError("Stored lesson learning objectives must be a list.")
 
     raw_content = lesson_data.get("content")
     if isinstance(raw_content, dict):
@@ -165,6 +169,7 @@ def extract_lesson_text(
         lesson_id=resolved_lesson_id,
         title=title,
         topic=topic,
+        learning_objectives=learning_objectives,
         passages=passages,
         full_text=full_text,
         word_count=total_words,

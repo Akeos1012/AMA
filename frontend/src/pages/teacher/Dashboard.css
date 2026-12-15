@@ -1,0 +1,50 @@
+.page-teacher-dashboard .teacher-dashboard-error {
+  margin-bottom: 20px;
+  color: var(--color-danger, #b42318);
+}
+
+.page-teacher-dashboard .teacher-dashboard-error p {
+  margin-bottom: 8px;
+}
+
+.page-teacher-dashboard .teacher-dashboard-activity-list {
+  margin: 0;
+  padding: 0 22px;
+  list-style: none;
+}
+
+.page-teacher-dashboard .teacher-dashboard-activity-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.page-teacher-dashboard .teacher-dashboard-activity-list li:last-child {
+  border-bottom: 0;
+}
+
+.page-teacher-dashboard .teacher-dashboard-activity-list li div {
+  display: grid;
+  gap: 4px;
+}
+
+.page-teacher-dashboard .teacher-dashboard-activity-list li span,
+.page-teacher-dashboard .teacher-dashboard-activity-list li time {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.page-teacher-dashboard .teacher-dashboard-activity-list li time {
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .page-teacher-dashboard .teacher-dashboard-activity-list li {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+  }
+}

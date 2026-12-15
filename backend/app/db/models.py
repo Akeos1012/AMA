@@ -327,6 +327,9 @@ class Lesson(SQLModel, table=True):
     )
     title: str
     topic: str | None = None
+    learning_objectives: list[str] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False)
+    )
     status: str = Field(default="draft")  # "draft" | "published"
     content: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSON))
     published_at: datetime | None = None

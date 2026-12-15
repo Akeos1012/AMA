@@ -11,8 +11,15 @@ Existing Firestore documents in the `lessons` collection store a `content`
 object with `schema_version: 1` and an ordered `blocks` array. The accepted
 block types are `heading`, `paragraph`, and `bullet_list`. `LessonCreateRequest`,
 `LessonUpdateRequest`, and `LessonResponse` are strict Pydantic models that
-reject unknown fields. Legacy Firestore documents remain valid without a
-migration.
+reject unknown fields. Existing lesson records receive an empty objective list
+from the additive schema migration until a teacher adds objectives.
+
+Lessons may also store up to 10 `learning_objectives`, each no longer than 500
+characters. Teachers enter the objectives for the lesson's selected grade and
+subject using the official [DepEd Revised K to 10 Curriculum guides](https://deped.gov.ph/revised-k-to-10-curriculum/);
+AMA may edit the wording to match its approved curriculum. Objectives are shown
+to students and guide AI quiz coverage, but lesson text remains the only factual
+source for generated questions and evidence.
 
 `PageLessonContent` is a separate, versioned authoring representation. It is
 not interchangeable with `LessonContent` and is not yet a field in the current

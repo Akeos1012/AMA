@@ -483,6 +483,7 @@ describe("teacher lesson management", () => {
       id: "lesson-new",
       title: "New topic",
       topic: "Energy",
+      learning_objectives: ["Explain how cells transfer energy."],
       content: {
         schema_version: 1,
         blocks: [
@@ -500,6 +501,10 @@ describe("teacher lesson management", () => {
     await user.click(screen.getByRole("button", { name: "Create lesson" }));
     await user.type(screen.getByRole("textbox", { name: "Lesson title" }), "New topic");
     await user.type(screen.getByRole("textbox", { name: "Lesson topic" }), "Energy");
+    await user.type(
+      screen.getByRole("textbox", { name: "Lesson learning objectives" }),
+      "Explain how cells transfer energy.\nIdentify the role of ATP.",
+    );
     await user.type(
       screen.getByRole("textbox", { name: "Block 1 paragraph text" }),
       "Cells transfer energy through ATP.",
@@ -523,6 +528,10 @@ describe("teacher lesson management", () => {
     expect(JSON.parse(createCall[2].body)).toEqual({
       title: "New topic",
       topic: "Energy",
+      learning_objectives: [
+        "Explain how cells transfer energy.",
+        "Identify the role of ATP.",
+      ],
       class_id: "class-1",
       class_ids: ["class-1"],
       subject_id: "subject-1",

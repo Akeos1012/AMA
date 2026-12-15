@@ -303,6 +303,19 @@ export default function StudentLessons() {
                     </div>
                   )}
                 </dl>
+                {lesson.learning_objectives?.length > 0 && (
+                  <section
+                    className="student-lesson-objectives"
+                    aria-labelledby="student-lesson-objectives-heading"
+                  >
+                    <h2 id="student-lesson-objectives-heading">Learning objectives</h2>
+                    <ul>
+                      {lesson.learning_objectives.map((objective, index) => (
+                        <li key={`${lesson.id}-objective-${index}`}>{objective}</li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
                 <LessonContent content={lesson.content} />
               </article>
             ) : null}

@@ -111,6 +111,78 @@ class ActivitiesTest(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
+    def test_lesson_learning_objectives_persist_and_update(self) -> None:
+        self.as_("teacher", "t1")
+        body = {
+            "title": "Energy transfer",
+            "topic": "Cell energy",
+            "subject_id": "sci",
+            "class_id": "7a",
+            "learning_objectives": [
+                "Explain how cells transfer energy.",
+                "Identify the role of ATP.",
+            ],
+            "content": {
+                "schema_version": 1,
+                "blocks": [
+                    {"type": "paragraph", "text": "Cells transfer energy through ATP."}
+                ],
+            },
+        }
+
+        created = self.client.post("/api/lessons", json=body)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["learning_objectives"], body["learning_objectives"])
+
+        updated_objectives = ["Describe ATP's role in energy transfer."]
+        updated = self.client.patch(
+            f"/api/lessons/{created.json()['id']}",
+            json={"class_id": "7a", "learning_objectives": updated_objectives},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["learning_objectives"], updated_objectives)
+
+        unrelated_update = self.client.patch(
+            f"/api/lessons/{created.json()['id']}",
+            json={"class_id": "7a", "topic": "Cellular energy"},
+        )
+        self.assertEqual(unrelated_update.status_code, 200, unrelated_update.text)
+        self.assertEqual(
+            unrelated_update.json()["learning_objectives"], updated_objectives
+        )
+
+        null_update = self.client.patch(
+            f"/api/lessons/{created.json()['id']}",
+            json={"class_id": "7a", "learning_objectives": None},
+        )
+        self.assertEqual(null_update.status_code, 422)
+
+    def test_lesson_learning_objectives_are_bounded(self) -> None:
+        self.as_("teacher", "t1")
+        body = {
+            "title": "Energy transfer",
+            "topic": "Cell energy",
+            "subject_id": "sci",
+            "class_id": "7a",
+            "content": {
+                "schema_version": 1,
+                "blocks": [
+                    {"type": "paragraph", "text": "Cells transfer energy through ATP."}
+                ],
+            },
+        }
+
+        for objectives in (
+            ["Objective"] * 11,
+            ["x" * 501],
+        ):
+            with self.subTest(objective_count=len(objectives), objective_length=len(objectives[0])):
+                response = self.client.post(
+                    "/api/lessons",
+                    json={**body, "learning_objectives": objectives},
+                )
+                self.assertEqual(response.status_code, 422)
+
     def publish(self, activity_id):
         self.as_("teacher", "t1")
         self.assertEqual(self.client.post(f"/api/activities/{activity_id}/publish").status_code, 200)
