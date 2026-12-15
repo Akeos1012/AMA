@@ -13,7 +13,11 @@ from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
 
-MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MiB
+# Upload size limit in MB. The VPS nginx currently accepts request bodies of
+# about 1 MB, so the default matches it; raise MAX_UPLOAD_MB together with
+# nginx's client_max_body_size.
+MAX_UPLOAD_MB = max(1, int(os.getenv("MAX_UPLOAD_MB", "1") or "1"))
+MAX_FILE_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 MAX_FILES = 5
 CHUNK_BYTES = 1024 * 1024
 

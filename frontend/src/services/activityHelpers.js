@@ -2,7 +2,13 @@ import { authenticatedFetch } from "./api.js";
 
 export const ACCEPTED_FILES = ".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.txt,.jpg,.jpeg,.png";
 export const MAX_FILES = 5;
-export const MAX_FILE_MB = 10;
+// Upload limit per upload (all files together), matching the server's nginx
+// request size. Raise VITE_MAX_UPLOAD_MB together with nginx and the
+// backend's MAX_UPLOAD_MB.
+export const MAX_FILE_MB = Math.max(1, Number(import.meta.env.VITE_MAX_UPLOAD_MB) || 1);
+// Room for the multipart form overhead inside the request limit.
+const UPLOAD_OVERHEAD_BYTES = 64 * 1024;
+export const UPLOAD_LIMIT_LABEL = `${MAX_FILE_MB} MB`;
 
 /** "2026-12-20T17:00" typed in Philippine time -> ISO string (UTC). */
 export function manilaLocalToIso(value) {
@@ -42,6 +48,10 @@ export function fileProblems(files, alreadyAttached = 0) {
     if (!allowed.includes(extension)) return `"${file.name}" is not an allowed file type.`;
     if (file.size > MAX_FILE_MB * 1024 * 1024) return `"${file.name}" is larger than ${MAX_FILE_MB} MB.`;
   }
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  if (total > MAX_FILE_MB * 1024 * 1024 - UPLOAD_OVERHEAD_BYTES) {
+    return `Files uploaded together must total less than ${MAX_FILE_MB} MB. Upload them one at a time or use smaller files.`;
+  }
   return "";
 }
 
@@ -67,6 +77,9 @@ export async function sendForm(user, endpoint, formData, method = "POST") {
     data = await response.json();
   } catch {
     data = null;
+  }
+  if (response.status === 413) {
+    throw new Error(`The upload is too large. Files must total less than ${MAX_FILE_MB} MB for now.`);
   }
   if (!response.ok) {
     throw new Error(typeof data?.detail === "string" ? data.detail : `Request failed (${response.status}).`);

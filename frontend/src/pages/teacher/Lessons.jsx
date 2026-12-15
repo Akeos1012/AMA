@@ -21,6 +21,7 @@ import {
   blockError,
 } from "./lessons/lessonContent.js";
 import "./Lessons.css";
+import { UPLOAD_LIMIT_LABEL } from "../../services/activityHelpers.js";
 
 const EMPTY_CONTENT_BLOCKS = [{ type: "paragraph", text: "" }];
 const MAX_LEARNING_OBJECTIVES = 10;
@@ -140,6 +141,9 @@ function statusMessage(status) {
   }
   if (status === 404) return "This lesson is no longer available.";
   if (status === 422) return "Some lesson details are invalid. Review the form and try again.";
+  if (status === 413) {
+    return `The file is too large. Imports must be less than ${UPLOAD_LIMIT_LABEL} for now.`;
+  }
   return "The lesson request could not be completed. Please try again.";
 }
 
@@ -1314,7 +1318,7 @@ export default function TeacherLessons() {
               <div>
                 <h4 id="lesson-import-title">Import text from a file</h4>
                 <p>
-                  Import TXT (2 MiB max) or selectable PDF text (20 MiB, 100 pages max).
+                  Import TXT or selectable PDF text (less than {UPLOAD_LIMIT_LABEL} for now, 100 pages max).
                   Scanned PDFs require manual text entry; OCR is not supported.
                 </p>
               </div>

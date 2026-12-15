@@ -6,6 +6,7 @@ import SpeedGrader from "./SpeedGrader.jsx";
 import { fetchJson, usePortalUser } from "../../services/usePortalUser.js";
 import {
   ACCEPTED_FILES,
+  UPLOAD_LIMIT_LABEL,
   downloadFile,
   fileProblems,
   formatBytes,
@@ -358,7 +359,7 @@ export default function TeacherActivities() {
                 <p className="teacher-portal-muted">No attachments.</p>
               )}
               <label className="teacher-portal-field">
-                Add files (PDF, Word, PowerPoint, Excel, TXT, JPG, PNG · up to 10 MB each)
+                Add files (PDF, Word, PowerPoint, Excel, TXT, JPG, PNG · less than {UPLOAD_LIMIT_LABEL} per upload)
                 <input type="file" aria-label="Attach files" multiple accept={ACCEPTED_FILES} disabled={busyId === editing.id} onChange={uploadAttachments} />
               </label>
             </div>

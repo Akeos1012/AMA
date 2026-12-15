@@ -4,6 +4,7 @@ import Spinner from "../../components/Spinner.jsx";
 import { fetchJson, usePortalUser } from "../../services/usePortalUser.js";
 import {
   ACCEPTED_FILES,
+  UPLOAD_LIMIT_LABEL,
   downloadFile,
   fileProblems,
   formatBytes,
@@ -169,7 +170,7 @@ export default function StudentActivities() {
                 <textarea aria-label="Your answer" rows={5} maxLength={20000} value={text} onChange={(event) => setText(event.target.value)} />
               </label>
               <label className="teacher-portal-field">
-                Attach files (PDF, Word, PowerPoint, Excel, TXT, JPG, PNG · up to 10 MB each, 5 files total)
+                Attach files (PDF, Word, PowerPoint, Excel, TXT, JPG, PNG · less than {UPLOAD_LIMIT_LABEL} per upload, 5 files total)
                 <input
                   key={fileInputKey}
                   type="file"
